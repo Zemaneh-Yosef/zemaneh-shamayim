@@ -576,6 +576,25 @@ class FineTiles:
                 self.builder = Builder(fine, self.dir, None)
             except ImportError:
                 log.warning("terrain.fine needs rasterio to build chunks: only prebuilt ones are used")
+        self._init_state(max_in_memory)
+
+    @classmethod
+    def from_dir(cls, folder: Path, max_km: float = 10.0, step_arcsec: float = 1 / 3,
+                 max_in_memory: int = 48) -> "FineTiles":
+        """The chunks already built in `folder` (a <terrain.fine.dir>/<signature> folder, named by it), read only:
+        nothing is built, and no config is needed (make_horizon.py --fine)."""
+        self = cls.__new__(cls)
+        self.dir = Path(folder)
+        if not self.dir.is_dir():
+            raise FileNotFoundError(f"no fine terrain folder {self.dir}")
+        self.sig, self.names, self.builder = self.dir.name, [], None
+        self.max_km = float(max_km)
+        self.step = float(step_arcsec) / 3600.0
+        self.n = int(round(FINE_CHUNK_DEG / self.step)) + 1
+        self._init_state(max_in_memory)
+        return self
+
+    def _init_state(self, max_in_memory: int) -> None:
         self.cache: "OrderedDict[tuple[int, int], np.ndarray | None]" = OrderedDict()
         self.max = max_in_memory
         self.lock = threading.Lock()

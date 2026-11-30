@@ -3,12 +3,12 @@
 How well the computed visible sunrise matches sunrises people actually timed, and the tools used to check
 it. See [How it works](how-it-works.md) for what is being checked.
 
-**Summary:** on Rav Druk's 519 usable sunrises at Armon HaNatziv (1993–96; terrain v4, full run of 20 Nov 2026),
-the computed visible sunrise with ERA5's air along the path is −0.2 s on average and 10.5 s rms (11.4 s with
-Jerusalem's monthly normals and Keller & Hall's inversion rule); his 1,400 sunrises of 1985–92 and Yisroel
-Golan's 200 at Nevei Yaakov rank the same. Rav Zuriel's 88 sunrises in Bnei Brak (1961–92), on the coast,
-do not: there ERA5 and the normals do not help, and the standard refraction is best (10.6 s rms). With
-terrain v3 the ERA5 figures are 10.6 s (1993–96) and 12.1 s (1985–92).
+**Summary:** on Rav Druk's 519 usable sunrises at Armon HaNatziv (1993–96; terrain v4, horizons from the live server's terrain: FathomDEM v1.0 layers plus the fine near-range
+terrain within 10 km), the computed visible sunrise with ERA5's air along the path is 0.0 s on average
+and 10.6 s rms (11.5 s with Jerusalem's monthly normals and Keller & Hall's inversion rule); his 1,400 sunrises
+of 1985–92 and Yisroel Golan's 200 at Nevei Yaakov rank the same. Rav Zuriel's 88 sunrises in Bnei Brak (1961–92),
+on the coast, do not: there ERA5 and the normals do not help, and the standard refraction is best (10.5 s rms).
+With terrain v3 the ERA5 figures are 10.6 s (1993–96) and 12.1 s (1985–92).
 
 ## ERA5 profiles for past dates (`era5_profiles.py`)
 
@@ -25,10 +25,18 @@ The commands for the three sites (from the server folder; the dates files are th
 
 ```sh
 venv/bin/pip install cdsapi            # and a CDS key in ~/.cdsapirc (https://cds.climate.copernicus.eu/how-to-api)
-# horizons: Keller's spots, point mode, eye height above sea level from --height. --tiles is the server's tile cache, read only; a fresh machine omits --no-download and fetches the tiles there
-venv/bin/python make_horizon.py 31.748553 35.237436 --height 754.9 --tiles /var/lib/zmanim-sky/tiles --no-download --out armon.json
-venv/bin/python make_horizon.py 31.842162 35.246491 --height 692.5 --tiles /var/lib/zmanim-sky/tiles --no-download --out golan-horizon.json
-venv/bin/python make_horizon.py 32.084319 34.832159 --height 52 --tiles /var/lib/zmanim-sky/tiles --no-download --out zuriel-horizon.json
+# horizons: Keller's spots, point mode, eye height above sea level from --height. make_horizon.py builds them from the
+# server's terrain, read only: with the server's config (--config PATH, default the file serve.py reads), or, where that
+# is not readable (0600), from the server's folders: --layers is its merged bare-earth tiles (<terrain.layers.dir>/<signature>;
+# /v1/terrain-version names the signatures: FathomDEM v1.0 in Israel), --fine its fine near-range chunks
+# (<terrain.fine.dir>/<signature>, within 10 km), --tiles its plain tiles
+L=/var/lib/zmanim-sky/dem-layers/4f4ce687ec
+F=/var/lib/zmanim-sky/dem-fine/ce251f1e25
+A="--layers $L --fine $F --tiles /var/lib/zmanim-sky/tiles --no-download"
+venv/bin/python make_horizon.py 31.74855 35.23744 --height 754.9 $A --out armon.json
+venv/bin/python make_horizon.py 31.84216 35.24649 --height 692.5 $A --out golan-horizon.json
+venv/bin/python make_horizon.py 32.08432 34.83216 --height 52 $A --out zuriel-horizon.json
+# the coordinates are rounded to 5 decimals, as /v1/horizon rounds them, so the horizons equal the server's; --srtm: raw SRTM only
 # ERA5 path profiles (--cache keeps the downloaded box, so a rerun downloads nothing)
 venv/bin/python era5_profiles.py --lat 31.748553 --lon 35.237436 --dates druk.csv --event sunrise --cache era5-cache --out era5-druk.json -v
 venv/bin/python era5_profiles.py --lat 31.842162 --lon 35.246491 --dates golan.csv --event sunrise --cache era5-cache --out era5-golan.json -v
@@ -83,7 +91,11 @@ Places and eye heights (above sea level):
 | Golan, Nevei Yaakov ("MA" shul) | 31.842162, 35.246491 | 692.5 m (ground) |
 | Zuriel, Bnei Brak | 32.084319, 34.832159 | 52 m |
 
-Zuriel's point is Keller's "fictitious observation point", an average of three places near Ponevezh.
+Zuriel's point is Keller's "fictitious observation point" (`optZuriel` in `Drukfrm.frm`), an average of three places near
+Ponevezh at 52 m, whose locations and heights Keller & Hall (2022) say were surmised. The eye height moves the
+mean by +0.5 s per metre (the horizon rises as the eye does): the −6 s mean of the normals and ERA5 vanishes near 64 m
+(65 m for the normals, 64 m for ERA5, 55 m for the standard refraction), and the rms of the normals and ERA5 is lowest at 60–70 m
+(10.7–11.2 s). The point is 8.4 m above the FathomDEM v1.0 ground there (43.6 m).
 
 The monthly normals are Rabbi Keller's monthly minimum and mean temperatures in `Drukfrm.frm`
 (`observations-all-places/`, routine `cmdRunNetzski6_Click`), one pair of rows per site (Druk, Golan, Zuriel):
@@ -96,37 +108,39 @@ dropped in the figures below (|difference| > 300 s); no other observation reache
 ## Results
 
 Observed minus computed, in seconds (positive: the Sun was seen later than computed): mean / rms. Terrain v4,
-SRTM horizons at the spots above (point mode, 100 m grid, 1–150 km), Keller's normals, ERA5 profiles with
-`follow_terrain` off, as the server runs; run of 20 Nov 2026.
+horizons at the spots above (coordinates to 5 decimals) from the live server's terrain: the bare-earth layers
+(FathomDEM v1.0 in Israel) plus the fine near-range terrain within 10 km (sources nrcan-hrdem-2m-dtm,
+usgs-3dep-13arcsec, ign-rgealti-5m and jerusalem-dtm-10m); point mode, 100 m grid, 1–150 km. They equal the
+server's `/v1/horizon` answers at the three spots. The atmospheres are Keller's normals, ERA5 profiles with `follow_terrain` off, as the server runs.
 
 | atmosphere | Druk 1993–96 (519) | Druk 1985–92 (1,400) | all Druk (1,919) | Golan (200) | Zuriel (88) |
 |---|---|---|---|---|---|
-| standard 34.48′ | +5.0 / 16.0 | +2.9 / 17.1 | +3.4 / 16.8 | +8.3 / 14.8 | −2.0 / 10.6 |
-| monthly normals | −4.2 / 13.5 | −6.0 / 15.7 | −5.5 / 15.1 | −1.2 / 10.5 | −7.3 / 12.6 |
-| monthly normals + Keller & Hall's inversion rule | −1.0 / 11.4 | −2.3 / 13.2 | −1.9 / 12.7 | +0.4 / 9.3 | −7.3 / 12.6 |
-| ERA5 path profiles | −0.2 / 10.5 | −1.8 / 12.3 | −1.4 / 11.9 | −0.3 / 8.8 | −6.5 / 12.3 |
+| standard 34.48′ | +5.2 / 16.4 | +3.1 / 17.5 | +3.7 / 17.2 | +8.7 / 15.2 | −1.4 / 10.5 |
+| monthly normals | −4.0 / 13.7 | −5.8 / 15.9 | −5.3 / 15.3 | −0.8 / 10.5 | −6.6 / 12.3 |
+| monthly normals + Keller & Hall's inversion rule | −0.8 / 11.5 | −2.1 / 13.2 | −1.7 / 12.8 | +0.9 / 9.2 | −6.6 / 12.3 |
+| ERA5 path profiles | 0.0 / 10.6 | −1.6 / 12.5 | −1.2 / 12.0 | +0.2 / 8.8 | −5.9 / 12.1 |
 
 Nov–Jan rms (November, December, January only; the same observations; Druk 1993–96 98 of them, 1985–92 299, all 397, Golan 18, Zuriel 30):
 
 | atmosphere | Druk 1993–96 | Druk 1985–92 | all Druk | Golan | Zuriel |
 |---|---|---|---|---|---|
-| standard 34.48′ | 22.6 s | 24.9 s | 24.4 s | 14.7 s | 12.3 s |
-| monthly normals | 25.1 s | 27.0 s | 26.5 s | 16.7 s | 14.5 s |
-| monthly normals + Keller & Hall's inversion rule | 19.0 s | 19.9 s | 19.7 s | 6.7 s | 14.5 s |
-| ERA5 path profiles | 16.8 s | 18.3 s | 18.0 s | 10.5 s | 14.1 s |
+| standard 34.48′ | 23.0 s | 25.4 s | 24.8 s | 15.2 s | 12.2 s |
+| monthly normals | 25.5 s | 27.5 s | 27.0 s | 17.2 s | 14.1 s |
+| monthly normals + Keller & Hall's inversion rule | 19.1 s | 20.1 s | 19.9 s | 6.9 s | 14.1 s |
+| ERA5 path profiles | 17.0 s | 18.6 s | 18.3 s | 10.9 s | 13.7 s |
 
 In Jerusalem and Nevei Yaakov real air along the path does best or ties, nearly unbiased and with nothing
 tuned. Without dropping the two bad entries the 1993–96 rms is about 60 s for every method.
 
 Bnei Brak is different. The standard refraction is best there; ERA5 and the normals leave the computed sunrise
-6.5–7 s too early. The inversion rule never triggers (its row equals the normals'): the Sun rises over hills,
+6–7 s too early. The inversion rule never triggers (its row equals the normals'): the Sun rises over hills,
 with the horizon above 0.01°. Split at 1979, when ERA5's satellite data begin (mean / rms):
 
 | atmosphere | 1961–78 (61) | 1979–92 (27) |
 |---|---|---|
-| standard 34.48′ | −3.2 / 11.4 | +0.7 / 8.2 |
-| monthly normals (with or without the rule) | −8.0 / 13.4 | −5.6 / 10.5 |
-| ERA5 path profiles | −7.5 / 13.2 | −4.5 / 10.9 |
+| standard 34.48′ | −2.6 / 11.3 | +1.2 / 8.4 |
+| monthly normals (with or without the rule) | −7.3 / 13.1 | −5.1 / 10.3 |
+| ERA5 path profiles | −6.5 / 12.8 | −4.5 / 10.3 |
 
 After 1979 every method is 2–3 s closer in rms, and ERA5 against the normals is unchanged: the better air after
 1979 does not show at this site.
@@ -185,7 +199,7 @@ terrain-v3 run all three leave the Jerusalem validation numbers unchanged; not c
 
 On the 368 sunrises in Keller's text file (`DRUK9396.DAT`), ERA5 gave +0.6 s / 13.5 s rms, and ERA5 with
 `follow_terrain` on −1.8 s / 15.2 s (Nov–Jan 23.8 s against 20.2 s, pushing an already late computed
-sunrise later still): the shift, done with model air, made it worse, so it is off. On the Results sets above it does the same: with `follow_terrain` on, ERA5 gives
+sunrise later still): the shift, done with model air, made it worse, so it is off. On the Results sets above (with horizons from the FABDEM-based layer set) it does the same: with `follow_terrain` on, ERA5 gives
 +1.2 / 10.8, +0.2 / 13.1, +0.5 / 12.5, +1.1 / 9.1 and −6.5 / 12.5 s (Druk 1993–96, 1985–92, all, Golan, Zuriel),
 and 18.1, 19.4, 19.1, 12.8 and 14.4 s rms in Nov–Jan. Keller & Hall
 (2022, *Computers & Geosciences* 161, 105044, Fig. 8) reported their version bringing the winter error from

@@ -234,8 +234,9 @@ yet on disk, the fine chunks not yet built, the spots to search) times how long 
 Those times are learned from the real ones (`<data_dir>/horizon-timing.json`; until measured: 15 s a download,
 the median of the merged tiles built so far or 60 s, 6 s a fine chunk, ~1 s + 0.04 s a spot), so the estimate
 gets closer as the server works. `retryAfterS` is `etaS` within 3–60 s. `make_horizon.py` does
-the same from the command line (same output as `/v1/horizon`; tiles downloaded into `./tiles` unless
-`--no-download`):
+the same from the command line (same horizons as `/v1/horizon`, from the terrain the server config names: its merged
+layers, fine terrain and plain tiles, read only; `--config PATH`, or `--layers DIR` / `--fine DIR` / `--tiles DIR` where the config is
+not readable; `--srtm` for raw SRTM tiles downloaded into `./tiles` unless `--no-download`):
 
 ```sh
 venv/bin/python make_horizon.py 31.748553 35.237436 --height 754.9 --out armon-hanatziv.json

@@ -188,8 +188,13 @@ DEFAULT_CONFIG = {
 }
 
 
+def config_path(path: str | None = None) -> str:
+    """The config file: `path`, else $ZMANIM_SKY_CONFIG / $REFRACTION_CONFIG, else config.json beside the code."""
+    return path or (os.environ.get("ZMANIM_SKY_CONFIG") or os.environ.get("REFRACTION_CONFIG")) or str(HERE / "config.json")
+
+
 def load_config(path: str | None = None) -> dict:
-    path = path or (os.environ.get("ZMANIM_SKY_CONFIG") or os.environ.get("REFRACTION_CONFIG")) or str(HERE / "config.json")
+    path = config_path(path)
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if Path(path).exists():
         user = json.loads(Path(path).read_text())

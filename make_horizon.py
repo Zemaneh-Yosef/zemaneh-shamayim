@@ -1,14 +1,31 @@
 #!/usr/bin/env python3
-"""Build terrain horizons for visible sunrise / sunset from SRTM elevation tiles (command-line version
-of the server's /v1/horizon; same output).
+"""Build terrain horizons for visible sunrise / sunset (command-line version of the server's /v1/horizon;
+same output, from the same terrain).
 
-    python3 make_horizon.py LAT LON [--tiles DIR] [--height M | --eye 1.7] [--radius-km 0.8] [--out horizon.json]
+    python3 make_horizon.py LAT LON [--config PATH] [--height M | --eye 1.7] [--radius-km 0.8] [--out horizon.json]
     python3 make_horizon.py --bbox SOUTH,WEST,NORTH,EAST [--grid-m 100] [--out neighbourhood.json]
+    python3 make_horizon.py LAT LON --srtm [--tiles DIR] [--no-download]
     add --moon for moonrise / moonset horizons too (vantage spots at --moon-percentile, default 90)
 
-Tiles (SRTM .hgt / .hgt.gz, 1" or 3", named like N31E035.hgt.gz) are read from DIR and, unless
---no-download, fetched there as needed from https://s3.amazonaws.com/elevation-tiles-prod/skadi/
-(free, no key). Where that tile set has no tile, the area is open sea (0 m).
+The terrain is the server's: make_horizon.py reads the server's config (--config; default the file serve.py
+reads: $ZMANIM_SKY_CONFIG, else config.json beside the code) and builds it through server_terrain.py, as serve.py
+does: the merged bare-earth layers (terrain.layers: FathomDEM, FABDEM, ...), the fine near-range terrain
+(terrain.fine) and the plain SRTM tiles (terrain.tiles_dir) where the others have no data. It only reads: a
+layer tile or fine chunk that is not built is not built here (the plain tile is used, as for a server without
+terrain.layers.auto_build), and the base level's annotations (terrain.base), which do not change the sunrise /
+sunset horizons, are left out. An unreadable config is an error.
+
+Where the config is not readable (the server's is 0600, and holds secrets), name the folders directly:
+    --layers DIR   the server's merged bare-earth tiles: <terrain.layers.dir>/<signature>, e.g.
+                   /var/lib/zmanim-sky/dem-layers/4f4ce687ec (the live /v1/terrain-version names the signature)
+    --fine DIR     its fine near-range chunks: <terrain.fine.dir>/<signature> (within --fine-km, default 10)
+    --tiles DIR    its plain tiles (required then: there is no config to say where they are)
+Given without --config, these make the config unnecessary; given with it, they replace what it names.
+
+--srtm ignores the config and uses raw SRTM only: tiles (.hgt / .hgt.gz, 1" or 3", named like N31E035.hgt.gz)
+read from --tiles (default ./tiles) and, unless --no-download, fetched there as needed from
+https://s3.amazonaws.com/elevation-tiles-prod/skadi/ (free, no key). Where that tile set has no tile, the area
+is open sea (0 m). Without --srtm, --tiles replaces terrain.tiles_dir and --no-download stops downloads.
 
 Output (a HorizonSet; pass it straight to getVisibleSunrise / getVisibleSunset / getSunrises):
     {"mode": "point" | "vantage",
@@ -25,10 +42,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
 import terrain
+from common import DEFAULT_CONFIG, config_path, load_config
+from server_terrain import ServerTerrain
 
 
 def main(argv=None):
@@ -36,8 +56,15 @@ def main(argv=None):
     ap.add_argument("lat", type=float, nargs="?")
     ap.add_argument("lon", type=float, nargs="?")
     ap.add_argument("--bbox", help="vantage search inside SOUTH,WEST,NORTH,EAST (lat/lon default to its centre)")
-    ap.add_argument("--tiles", type=Path, default=Path("tiles"), help="tile folder (default ./tiles)")
-    ap.add_argument("--no-download", action="store_true", help="use only tiles already in --tiles")
+    ap.add_argument("--config", help="server config (default: the file serve.py reads)")
+    ap.add_argument("--layers", type=Path, help="the server's merged bare-earth tile folder (see above)")
+    ap.add_argument("--fine", type=Path, help="the server's fine near-range chunk folder (see above)")
+    ap.add_argument("--fine-km", type=float, default=10.0, help="reach of --fine (default 10, as terrain.fine.max_km)")
+    ap.add_argument("--srtm", action="store_true",
+                    help="raw SRTM only, not the server's terrain (for comparisons); --config is not read")
+    ap.add_argument("--tiles", type=Path,
+                    help="plain tile folder (default: terrain.tiles_dir of the config; with --srtm ./tiles)")
+    ap.add_argument("--no-download", action="store_true", help="use only tiles already in the tile folder")
     ap.add_argument("--eye", type=float, default=1.7, help="eye height above the ground, m (default 1.7)")
     ap.add_argument("--height", type=float,
                     help="observer height above sea level, m (point mode; default ground + eye)")
@@ -56,7 +83,32 @@ def main(argv=None):
     if bbox is None and (a.lat is None or a.lon is None):
         ap.error("give LAT LON, or --bbox")
     logging.basicConfig(level=logging.INFO, format="# %(message)s")
-    tiles = terrain.Tiles(a.tiles, None if a.no_download else terrain.SKADI)
+    if a.srtm:
+        tiles = terrain.Tiles(a.tiles or Path("tiles"), None if a.no_download else terrain.SKADI)
+    else:
+        if (a.layers or a.fine) and not a.config:
+            if a.tiles is None:
+                ap.error("--layers / --fine without --config also need --tiles (the plain tile folder)")
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        else:
+            path = config_path(a.config)
+            try:
+                if not Path(path).exists():
+                    raise FileNotFoundError("no such file")
+                cfg = load_config(path)
+            except (OSError, ValueError) as e:
+                sys.exit(f"cannot read the server config {path}: {e}\n"
+                         "give --config PATH, or --layers DIR (and --fine DIR, --tiles DIR) naming the server's "
+                         "terrain folders, or --srtm for raw SRTM only")
+        if a.fine:
+            cfg["terrain"]["fine"] = {**(cfg["terrain"].get("fine") or {}), "max_km": a.fine_km}
+        try:
+            st = ServerTerrain(cfg, builds=False, tiles_dir=a.tiles, download=not a.no_download,
+                               layers_dir=a.layers, fine_dir=a.fine)
+        except FileNotFoundError as e:
+            sys.exit(str(e))
+        tiles = st.tiles
+        print(f"# {st.describe()}", file=sys.stderr)
     try:
         res = terrain.horizon_set(tiles, a.lat, a.lon, radius_km=a.radius_km, bbox=bbox, grid_m=a.grid_m, eye=a.eye,
                                   height=a.height, min_km=a.min_km, max_km=a.max_km,

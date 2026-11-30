@@ -95,6 +95,7 @@ import haze_calibration
 import light_pollution
 import terrain
 import terrain_base
+from server_terrain import ServerTerrain
 import terrain_tiles
 import cesium_terrain
 from climatology import ClimGrid, build_profile, clim_dir
@@ -509,32 +510,13 @@ class Horizons:
         t = cfg["terrain"]
         self.cfg = t
         data = Path(cfg["data_dir"])
-        folder, url = Path(t["tiles_dir"] or data / "tiles"), t["tiles_url"] or None
         ua = f"zmanim-sky-server/0.1 ({cfg.get('contact') or 'no contact'})"
-        # Merged bare-earth tiles (dem_layers.py), when terrain.layers lists sources
-        self.dem = dem_layers.signature(t.get("layers"))
-        self.dem_sources = [s["name"] for s in dem_layers.enabled_sources(t.get("layers"))]
-        # the base level (terrain_base.py): its settings, and the layer sources that aren't bare earth
-        self.base = terrain_base.settings(t.get("base"))
-        self.surface_sources = {s["name"] for s in dem_layers.enabled_sources(t.get("layers")) if s.get("bare_earth") is False}
-        layered_dir, builder = dem_layers.layers_dir(cfg), None
-        if self.dem and t["layers"].get("auto_build"):
-            try:
-                builder = dem_layers.make_builder(cfg, terrain.Tiles(folder, url, user_agent=ua))
-            except ImportError:
-                log.warning("terrain.layers.auto_build is on but rasterio is not installed: "
-                            "only prebuilt merged tiles will be used")
-        if self.dem:
-            log.info("bare-earth layers %s (%s): %s", self.dem, layered_dir, ", ".join(self.dem_sources))
-        self.tiles = terrain.Tiles(folder, url, user_agent=ua, layered_dir=layered_dir, builder=builder)
-        self.layers_out = layered_dir
-        self.base_store = data / "base-surfaces"       # the base level's built surfaces (terrain_base.py)
-        # finer terrain for the near range (terrain.fine), e.g. USGS 3DEP 1/3"
-        self.tiles.fine = dem_layers.make_fine(cfg)
-        self.fine = self.tiles.fine and {"sig": self.tiles.fine.sig, "km": self.tiles.fine.max_km}
-        if self.fine:
-            log.info("fine near-range terrain %s within %g km: %s", self.fine["sig"], self.fine["km"],
-                     ", ".join(self.tiles.fine.names))
+        # the terrain a horizon is computed from (server_terrain.py; make_horizon.py builds the same)
+        self.st = st = ServerTerrain(cfg)
+        folder, layered_dir = st.folder, st.layers_out
+        self.dem, self.dem_sources, self.base = st.dem, st.dem_sources, st.base
+        self.surface_sources, self.layers_out, self.base_store = st.surface_sources, st.layers_out, st.base_store
+        self.tiles, self.fine = st.tiles, st.fine
         self.dir = data / "horizons"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.tiles_folder = folder
@@ -671,33 +653,10 @@ class Horizons:
                 "base": terrain_base.signature(self.base)}
 
     def base_revs(self, tiles) -> str:
-        """Which merged tiles a base surface was built from, and their revisions (dem_layers.py build --force): a
-        stored surface is rebuilt when a tile under it was merged or rebuilt since."""
-        if not self.dem or self.layers_out is None:
-            return ""
-        d = self.layers_out
-        return json.dumps({f"{i},{j}": dem_layers.tile_rev(d, i, j) for i, j in tiles
-                           if (d / f"{terrain.tile_name(i, j)}.json").exists()}, sort_keys=True)
+        return self.st.base_revs(tiles)
 
     def non_bare(self, lat_i: int, lon_i: int) -> float | None:
-        """The fraction of a 1x1 degree tile's land that isn't bare earth (the skadi fallback, or a layer source
-        marked "bare_earth": false), for the base level (Decision 3); None for open sea."""
-        name = terrain.tile_name(lat_i, lon_i)
-        d = self.layers_out
-        if d is not None:
-            if (d / f"{name}.sea").exists():
-                return None
-            info = d / f"{name}.json"
-            if info.exists():
-                frac = json.loads(info.read_text()).get("fraction_by_source", {})
-                land = 1.0 - frac.get("sea (no data)", 0.0)
-                bad = sum(v for k, v in frac.items() if k == "skadi (fallback)" or k in self.surface_sources)
-                return bad / land if land > 0 else None
-        a = self.tiles.tile(lat_i, lon_i)               # the plain (skadi) tile: a surface model where it's land
-        if a is None:
-            return None
-        land = float((a > 0).mean())
-        return 1.0 if land > 0 else None
+        return self.st.non_bare(lat_i, lon_i)
 
     def _reach(self, p: dict, km: float) -> tuple[float, float, float, float]:
         """south, west, north, east of the vantage points plus km around them"""
@@ -858,8 +817,7 @@ class Horizons:
                                       min_km=p["min_km"], max_km=p["max_km"],
                                       max_candidates=int(self.cfg["max_candidates"]),
                                       moon=p.get("moon", False), moon_percentile=p.get("moon_percentile", 90.0),
-                                      base={"settings": self.base, "non_bare": self.non_bare, "key": self.dem or "",
-                                            "store": self.base_store, "revs": self.base_revs})
+                                      base=self.st.base_arg())
             if layers_v:
                 res["terrain"] = {"layers": layers_v, "sources": self.dem_sources}
             if fine_v:

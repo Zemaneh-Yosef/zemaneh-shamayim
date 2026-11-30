@@ -115,8 +115,13 @@ What a local run without more setup does *not* have:
   warning and uses the default elevation tiles.
 * `/v1/area` and `area=auto` need `areas.sqlite`, built by `build_areas.py` (a few GB of downloads).
 
-`make_horizon.py` computes the same horizon without the server:
-`venv/bin/python make_horizon.py 31.7486 35.2374 --out armon.json`.
+`make_horizon.py` computes the same horizon without the server, from the same terrain: it reads the server's
+config (`--config`, default the file `serve.py` reads) and builds the merged bare-earth layers, the fine
+near-range terrain and the plain tiles through `server_terrain.py`, as the server does:
+`venv/bin/python make_horizon.py 31.7486 35.2374 --out armon.json`. It only reads: layer tiles and fine chunks
+that are not built are not built. Where the config is not readable (it is 0600 and holds secrets), `--layers DIR`
+(the server's `<terrain.layers.dir>/<signature>` folder), `--fine DIR` and `--tiles DIR` name the terrain
+folders directly; `--srtm` uses raw SRTM only, for comparisons. See the docstring of `make_horizon.py`.
 
 ## What's in the repository
 
@@ -138,7 +143,7 @@ All the Python files sit at the top level and share `config.json` (or the file i
 | **Terrain** | |
 | `terrain.py` | the horizon computation: elevation tiles, lines of sight, vantage-point search |
 | `dem_layers.py` | merged bare-earth tiles (`terrain.layers`) and fine terrain (`terrain.fine`); `build`, `info`, `test-fine` |
-| `make_horizon.py` | `/v1/horizon` from the command line |
+| `make_horizon.py` | `/v1/horizon` from the command line, from the server's terrain |
 | `terrain_tiles.py`, `cesium_terrain.py` | the terrain as web-map tiles and as Cesium quantized-mesh, for the 3D view |
 | **Areas and the night sky** | |
 | `areas.py`, `build_areas.py` | official areas: the lookup, and building `areas.sqlite` for the whole world |
