@@ -3,12 +3,12 @@
 How well the computed visible sunrise matches sunrises people actually timed, and the tools used to check
 it. See [How it works](how-it-works.md) for what is being checked.
 
-**Summary:** on Rav Druk's 519 usable sunrises at Armon HaNatziv (1993–96; terrain v4, horizons from the live server's terrain: FathomDEM v1.0 layers plus the fine near-range
+**Summary:** on Rav Druk's 519 usable sunrises at Armon HaNatziv (1993–96; horizons from the live server's terrain: FathomDEM v1.0 layers plus the fine near-range
 terrain within 10 km), the computed visible sunrise with ERA5's air along the path is 0.0 s on average
 and 10.6 s rms (11.5 s with Jerusalem's monthly normals and Keller & Hall's inversion rule); his 1,400 sunrises
 of 1985–92 and Yisroel Golan's 200 at Nevei Yaakov rank the same. Rav Zuriel's 88 sunrises in Bnei Brak (1961–92),
 on the coast, do not: there ERA5 and the normals do not help, and the standard refraction is best (10.5 s rms).
-With terrain v3 the ERA5 figures are 10.6 s (1993–96) and 12.1 s (1985–92).
+On the SRTM horizons of the October 2026 run the ERA5 figures are 10.6 s (1993–96) and 12.1 s (1985–92).
 
 ## ERA5 profiles for past dates (`era5_profiles.py`)
 
@@ -107,8 +107,8 @@ dropped in the figures below (|difference| > 300 s); no other observation reache
 
 ## Results
 
-Observed minus computed, in seconds (positive: the Sun was seen later than computed): mean / rms. Terrain v4,
-horizons at the spots above (coordinates to 5 decimals) from the live server's terrain: the bare-earth layers
+Observed minus computed, in seconds (positive: the Sun was seen later than computed): mean / rms.
+Horizons at the spots above (coordinates to 5 decimals) from the live server's terrain: the bare-earth layers
 (FathomDEM v1.0 in Israel) plus the fine near-range terrain within 10 km (sources nrcan-hrdem-2m-dtm,
 usgs-3dep-13arcsec, ign-rgealti-5m and jerusalem-dtm-10m); point mode, 100 m grid, 1–150 km. They equal the
 server's `/v1/horizon` answers at the three spots. The atmospheres are Keller's normals, ERA5 profiles with `follow_terrain` off, as the server runs.
@@ -145,9 +145,9 @@ with the horizon above 0.01°. Split at 1979, when ERA5's satellite data begin (
 After 1979 every method is 2–3 s closer in rms, and ERA5 against the normals is unchanged: the better air after
 1979 does not show at this site.
 
-### Terrain v3 comparisons (October 2026 run)
+### Comparisons on the October 2026 horizons
 
-The numbers in this subsection are from a terrain v3 run in October 2026 that used approximate Jerusalem normals (not Keller's recorded ones), not from the 20 Nov 2026 run above. They are comparisons between methods, not current scores.
+The numbers in this subsection are from a run in October 2026 on SRTM horizons that also keep alternate crests and the lowest surface the line of sight crosses (`alternates`, `floorM`), with approximate Jerusalem normals (not Keller's recorded ones), not from the run above on the live server's horizons. They are comparisons between methods, not current scores.
 
 Real air along the path did best in both periods, unbiased and with nothing tuned. The winter error is
 scatter, not bias: fitted on one period and scored on the other, no winter correction (the 13 h rule at any
@@ -158,8 +158,8 @@ same: ERA5 8.9 s rms (mean +1.5 s), normals + rule 9.5 s, normals 10.9 s, the st
 eye at ground level; an eye on the roof (+10 m) fits worse (10.2 / 10.5 / 11.1 s). An eye height of 802 m
 at Armon HaNatziv fits clearly worse than 754.9 m.
 
-These v3 numbers use horizons from `terrain.py` version 3 (with `alternates` and `floorM`; version 4's crest
-refinement puts Armon HaNatziv's sunrises 1.4 s later on average, and v4 is scored in the Results above) and the client's terrain rays
+These numbers use the October 2026 SRTM horizons (with `alternates` and `floorM`; refining the crests puts
+Armon HaNatziv's sunrises 1.4 s later on average, and the Results above are scored with refined crests) and the client's terrain rays
 traced through the day's air (royzmanimwebsite `terrainElevation`). With the one-curvature terrain
 formula (`validateSunrise.mjs --terrain-compare`, row `era5:formula`) ERA5 scored +1.5 s / 10.8 s, +0.1 s /
 12.2 s and +2.1 s / 9.2 s (Druk 1993–96, Druk 1985–92, Golan): the traced rays move sunrise about 0.65 s later
@@ -193,7 +193,7 @@ directly where it still misses (a jump between rays that run along a warm layer 
 clear it). The image search (`setTerrainImageSearch('auto')`, on by default) finds the water's or far shore's
 visible edge above rays that only skim the water. Early Sun images (`setEarlySunImages`, off by default) let a
 ray aimed just above the horizon that the air bends more than the horizon ray see the Sun first. On the
-terrain-v3 run all three leave the Jerusalem validation numbers unchanged; not checked with v4.
+October 2026 horizons all three leave the Jerusalem validation numbers unchanged; not checked on the horizons of the Results above.
 
 ## Columns on the real ground (`follow_terrain`) and radiosondes
 
