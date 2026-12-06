@@ -181,6 +181,11 @@ DEFAULT_CONFIG = {
         # 1993-96 sunrises with ERA5 it made the fit worse (rms 15.2 s against 13.5 s; docs/validation.md).
         "follow_terrain": {"enabled": False, "max_km": 150.0, "full_m": 500.0, "fade_m": 2000.0,
                            "ground_radius_m": 1000.0},
+        # No answers for places farther from the equator than this (deg, either hemisphere; null: no limit). Past
+        # 65.73 deg the Sun does not set around the summer solstice (and past 67.40 does not rise around the winter
+        # one), at sea level and to the sunrise/sunset convention of -0.8333 deg (sun_event; the obliquity's drift
+        # moves it under 0.01 deg a century). Zemaneh Yosef does not support such places.
+        "max_abs_lat": 65.7,
         "max_days": 400,          # longest date range one request may ask for
         "max_threads": 64,        # requests handled at once; more wait for a free thread
         "allow_origin": "*",

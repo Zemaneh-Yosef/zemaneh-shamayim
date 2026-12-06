@@ -118,6 +118,16 @@ def run(tmp: Path, json_out: Path | None):
         raise AssertionError("expected 404 outside region")
     except urllib.error.HTTPError as err:
         assert err.code == 404
+    # past api.max_abs_lat (the Sun stops setting at 65.73 deg): refused on every endpoint, before any data is read
+    for q in ("/v1/path-profiles?lat=69.65&lon=18.96", "/v1/horizon?lat=-70&lon=10",
+              "/v1/light-pollution?bbox=65.6,18,65.8,19", "/v1/area?lat=78.2&lon=15.6"):
+        try:
+            urllib.request.urlopen(base + q)
+            raise AssertionError(f"expected 403 for {q}")
+        except urllib.error.HTTPError as err:
+            assert err.code == 403 and json.loads(err.read())["unsupported"] is True, q
+    assert serve.beyond_max_lat(full, {"lat": ["65.6"]}) is None
+    assert serve.beyond_max_lat({**full, "api": {**full["api"], "max_abs_lat": None}}, {"lat": ["80"]}) is None
     srv.shutdown()
     if json_out:
         json_out.write_text(json.dumps(body))

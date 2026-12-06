@@ -48,6 +48,10 @@ horizon, the air the sunlight bends through, and how bright the night sky is.
 | `/v1/cesium-terrain/layer.json`, `/{z}/{x}/{y}.terrain` | the same terrain in Cesium's format (quantized-mesh, with surface normals), for the website's 3D horizon view |
 | `/v1/status` | the live forecast cycle and how much climatology each region holds |
 
+Places past `api.max_abs_lat` (default 65.7° north or south) get a `403` with `"unsupported": true` from every
+endpoint that takes `lat` or `bbox`: from 65.73° the Sun does not set around the summer solstice (and from 67.40°
+does not rise around the winter one), which Zemaneh Yosef does not support. `null` turns the limit off.
+
 No API keys are needed: every source is free public data (NOAA, USGS, NRCan, IGN, FABDEM, Deltares, JAXA, ESA,
 OpenStreetMap, the US Census, the World Atlas, AERONET). It's Python with a small set of dependencies and runs
 on a modest VPS behind nginx. Some of that data is licensed for non-commercial use only; see

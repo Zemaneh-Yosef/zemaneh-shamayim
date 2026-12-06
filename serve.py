@@ -949,6 +949,27 @@ def area_rule(q: dict) -> str | None:
     raise ValueError("area must be auto, city or finest")
 
 
+def beyond_max_lat(cfg: dict, q: dict) -> float | None:
+    """The request's latitude (lat=, or the bbox edge farther from the equator) when it is past
+    api.max_abs_lat, where the Sun stops rising or setting for part of the year; else None. Malformed values are
+    left to the endpoint, which says what is wrong with them."""
+    limit = cfg["api"].get("max_abs_lat")
+    if limit is None:
+        return None
+    lats = []
+    try:
+        if q.get("lat", [""])[0] != "":
+            lats.append(float(q["lat"][0]))
+        if q.get("bbox", [""])[0] != "":
+            b = [float(v) for v in q["bbox"][0].split(",")]
+            if len(b) == 4:
+                lats += [b[0], b[2]]
+    except ValueError:
+        return None
+    worst = max(lats, key=abs, default=None)
+    return worst if worst is not None and abs(worst) > float(limit) else None
+
+
 def find_area(index: areas.AreaIndex, cfg: dict, lat: float, lon: float, rule: str) -> dict | None:
     return index.find(lat, lon, rule, float(cfg.get("areas", {}).get("city_radius_km", areas.CITY_RADIUS_KM)))
 
@@ -1152,6 +1173,14 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         q = parse_qs(url.query)
         try:
+            past = beyond_max_lat(self.store.cfg, q)
+            if past is not None:
+                # a fixed answer for the place: the CDN keeps it as long as anything (and is purged with the areas)
+                limit = float(self.store.cfg["api"]["max_abs_lat"])
+                return self.send_json(403, {"error": f"latitude {past:g} is past {limit:g} deg, where the Sun stops "
+                                                     "rising or setting for part of the year: not supported",
+                                            "unsupported": True, "maxAbsLat": limit},
+                                      cache_s=86400, tags=("areas",))
             if url.path == "/v1/horizon":
                 # a partial answer (a fine-terrain chunk failed; built again after a while): 10 minutes, like
                 # /v1/terrain-version's for the same place

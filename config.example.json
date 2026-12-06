@@ -298,6 +298,7 @@
       300,
       400
     ],
+    "max_abs_lat": 65.7,
     "max_days": 400,
     "max_threads": 64,
     "allow_origin": "*"
