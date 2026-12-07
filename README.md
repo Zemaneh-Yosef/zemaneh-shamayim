@@ -580,6 +580,10 @@ most `cdn.browser_max_age_s` (a day) for browsers, which can't. Both carry `stal
 Answers not to keep (`/v1/status`, a horizon still computing) are `no-store`; a horizon built while a
 fine-terrain chunk could not be (it is built again on a later request) is kept 10 minutes.
 
+Every cacheable answer also carries an `ETag` (and `Vary: Accept-Encoding` where gzip is optional): a
+browser past its day, or Cloudflare, asks again with `If-None-Match` and gets `304 Not Modified` without the
+body while the answer is unchanged, so a horizon (50–300 KB) or a tile is not sent twice.
+
 </details>
 
 Cloudflare caches by file extension unless told otherwise, so `/v1/horizon?…` and the rest pass through
@@ -693,7 +697,7 @@ for t in tests/test_*.py; do python3 "$t" > /dev/null 2>&1 || echo "FAILED: $t";
 | `test_horizon_pending.py` | a slow first horizon: answered 503 "computing" in time with an estimate from the work left (the tiles its rays cross), computed once in the background however often it is asked for, then served; the timings learned and kept; a failure reported once, then retried |
 | `test_area_answer.py` | an area's horizon answer: the same bytes as merging the parsed answer, kept in memory, quick when asked again |
 | `test_areas.py` | build_areas.py (whole countries, the municipal and finer geoBoundaries levels, the big sources streamed, `--only`, a failed source keeping a country's areas, a killed build resumed), the lookup by both rules, `area=auto` / `finest` (with and without `outline=1`), a rebuilt file swapped in |
-| `test_light_pollution.py` (rasterio) | the light-pollution lookup on synthetic atlas tiles (pixel indices against the tiles' georeferencing, reads across tile edges, area masks and percentiles, LERC copies, downloads filling gaps, conversion on download, the HTTP endpoint) |
+| `test_light_pollution.py` (rasterio) | the light-pollution lookup on synthetic atlas tiles (pixel indices against the tiles' georeferencing, reads across tile edges, area masks and percentiles, LERC copies, downloads filling gaps, conversion on download, the HTTP endpoint; the server's background downloads answering 503 "computing" with an estimate, and ETag / 304 revalidation) |
 | `test_sky_measurements.py` | build_sky_measurements.py's filters on made-up Globe at Night rows, and the Moon |
 | `test_sky_change.py` (rasterio, h5py) | build_sky_change.py's skyglow kernel and convolution (across the date line), a synthetic NASA tile and raster, and the server's "satellite" correction (rates, extrapolation, readings carried, fallback to the trend) and its calibration by the readings (bright sites only, per region, refitted when the readings change) |
 | `test_climate_envelope.py` | the climate envelope on synthetic NOAA long-term means (each cell's range against the synthetic pattern, land carried to sea level, places without data, the endpoint's 200 / 400 / 404 / 503) |

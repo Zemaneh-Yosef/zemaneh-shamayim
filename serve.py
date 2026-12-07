@@ -442,6 +442,15 @@ class TilePending(HorizonPending):
         super().__init__(eta_s, work, "the terrain tile is still being made (its terrain is being fetched and built)")
 
 
+class LightPollutionPending(HorizonPending):
+    """/v1/light-pollution whose World Atlas tile is still being downloaded (light_pollution.AtlasPending) when the
+    request's wait (light_pollution.answer_within_s) ran out: answered as a horizon is, 503 "computing" with etaS /
+    retryAfterS."""
+
+    def __init__(self, eta_s: float, work: dict):
+        super().__init__(eta_s, work, "the light-pollution atlas tile for this place is still being downloaded")
+
+
 class HorizonTiming:
     """How long each part of a first horizon takes on this server, learned from the real ones (a moving
     average, kept in <data_dir>/horizon-timing.json across restarts): a 1" tile downloaded ("skadi"), a merged
@@ -1089,6 +1098,27 @@ def want_outline(q: dict) -> bool:
     return q.get("outline", [""])[0] in ("1", "true")
 
 
+def light_pollution_answer(lp: light_pollution.LightPollution, index: areas.AreaIndex, q: dict,
+                           cfg: dict | None = None) -> tuple[dict, int]:
+    """light_pollution_query, waiting up to lp.answer_within_s for atlas tiles still being downloaded (in the
+    background: light_pollution.AtlasPending); past that LightPollutionPending (503 "computing", etaS, retryAfterS).
+    Asking again joins the same download."""
+    deadline = time.monotonic() + lp.answer_within_s
+    for _ in range(64):                                # an area may span a few tiles, each fetched in turn
+        try:
+            return light_pollution_query(lp, index, q, cfg)
+        except light_pollution.AtlasPending as e:
+            job = lp.job(e.name)
+            if job is None:
+                continue                               # it finished meanwhile
+            if not job["done"].wait(max(0.0, deadline - time.monotonic())):
+                raise LightPollutionPending(*lp.eta(e.name)) from None
+            if job["error"] is not None:
+                lp.forget(e.name, job)                 # reported once; the next request tries again
+                raise job["error"]
+    raise RuntimeError("light-pollution tiles kept going missing; ask again")
+
+
 def light_pollution_query(lp: light_pollution.LightPollution, index: areas.AreaIndex, q: dict,
                           cfg: dict | None = None) -> tuple[dict, int]:
     """/v1/light-pollution: (response, cache seconds)."""
@@ -1149,35 +1179,52 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in cdn.cache_headers(self.store.cfg, cache_s, tags):
             self.send_header(k, v)
 
-    def send_json(self, status: int, obj, cache_s: int = 0, tags: tuple[str, ...] = ()) -> None:
-        body = json.dumps(obj, separators=(",", ":")).encode()
-        gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
-        if gz:
-            body = gzip.compress(body)
+    def send_body(self, status: int, content_type: str, body: bytes, cache_s: int = 0, tags: tuple[str, ...] = (),
+                  encoding: str | None = None, etag_of: bytes | None = None) -> None:
+        """One answer. A cacheable 200 carries an ETag (of etag_of, else of the body, plus the encoding), and a
+        request whose If-None-Match names it gets 304 with no body: a browser past its max-age, or the CDN,
+        revalidates a horizon (~50-300 KB) or a tile for the price of its headers. Vary: Accept-Encoding where the
+        body depends on it."""
+        etag = None
+        if status == 200 and cache_s:
+            tag = hashlib.sha1(body if etag_of is None else etag_of).hexdigest()[:20]
+            etag = f'"{tag}-{encoding}"' if encoding and etag_of is not None else f'"{tag}"'
+            match = self.headers.get("If-None-Match") or ""
+            if etag in (t.strip().removeprefix("W/") for t in match.split(",")) or match.strip() == "*":
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Access-Control-Allow-Origin", self.store.cfg["api"]["allow_origin"])
+                self.send_cache(cache_s, tags)
+                if etag_of is not None:
+                    self.send_header("Vary", "Accept-Encoding")
+                self.end_headers()
+                return
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Access-Control-Allow-Origin", self.store.cfg["api"]["allow_origin"])
         self.send_cache(cache_s, tags)
-        if gz:
-            self.send_header("Content-Encoding", "gzip")
+        if etag:
+            self.send_header("ETag", etag)
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+        if etag_of is not None:
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def send_json(self, status: int, obj, cache_s: int = 0, tags: tuple[str, ...] = ()) -> None:
+        raw = json.dumps(obj, separators=(",", ":")).encode()
+        gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
+        # mtime 0: the same answer is the same bytes
+        self.send_body(status, "application/json", gzip.compress(raw, mtime=0) if gz else raw, cache_s, tags,
+                       "gzip" if gz else None, etag_of=raw)
+
     def send_gzip_json(self, gz_body: bytes, cache_s: int, tags: tuple[str, ...] = ()) -> None:
         if "gzip" in (self.headers.get("Accept-Encoding") or ""):
-            body, enc = gz_body, True
+            self.send_body(200, "application/json", gz_body, cache_s, tags, "gzip", etag_of=gz_body)
         else:
-            body, enc = gzip.decompress(gz_body), False
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", self.store.cfg["api"]["allow_origin"])
-        self.send_cache(cache_s, tags)
-        if enc:
-            self.send_header("Content-Encoding", "gzip")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+            self.send_body(200, "application/json", gzip.decompress(gz_body), cache_s, tags, None, etag_of=gz_body)
 
     def send_terrain_tile(self, path: str) -> None:
         m = re.fullmatch(r"/v1/terrain-tiles/(\d+)/(\d+)/(\d+)\.png", path)
@@ -1192,14 +1239,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": str(e), "pending": True}, cache_s=3600, tags=("terrain",))
         except (ValueError, LookupError) as e:
             return self.send_json(404, {"error": str(e), "pending": False}, cache_s=86400, tags=("terrain",))
-        self.send_response(200)
-        self.send_header("Content-Type", "image/png")
-        self.send_header("Access-Control-Allow-Origin", self.store.cfg["api"]["allow_origin"])
         # made while some of its fine data was missing (not kept): not for long, like the horizons there
-        self.send_cache(2592000 if final else 600, ("terrain",))
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.send_body(200, "image/png", body, 2592000 if final else 600, ("terrain",))
 
     def send_cesium_terrain(self, path: str) -> None:
         """/v1/cesium-terrain/layer.json and /v1/cesium-terrain/{level}/{x}/{y}.terrain (cesium_terrain.py)."""
@@ -1215,15 +1256,8 @@ class Handler(BaseHTTPRequestHandler):
             body, final = ct.get(*map(int, m.groups()))
         except ValueError as e:
             return self.send_json(404, {"error": str(e)})
-        self.send_response(200)
-        self.send_header("Content-Type", "application/vnd.quantized-mesh")
-        self.send_header("Content-Encoding", "gzip")
-        self.send_header("Access-Control-Allow-Origin", self.store.cfg["api"]["allow_origin"])
         # a tile made from AWS's data while the server's own is on its way: not for long
-        self.send_cache(2592000 if final else 3600, ("terrain",))
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.send_body(200, "application/vnd.quantized-mesh", body, 2592000 if final else 3600, ("terrain",), "gzip")
 
     _cal: tuple = (None, None)          # (mtime, data) of haze-calibration.json
     _env: tuple = (None, None)          # (mtime, data) of climate-envelope.npz
@@ -1297,7 +1331,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path.startswith("/v1/cesium-terrain/"):
                 return self.send_cesium_terrain(url.path)
             if url.path == "/v1/light-pollution":
-                body, cache_s = light_pollution_query(self.lightpol, self.area_index(), q, self.store.cfg)
+                body, cache_s = light_pollution_answer(self.lightpol, self.area_index(), q, self.store.cfg)
                 return self.send_json(200, body, cache_s=cache_s, tags=("lightpol", "areas"))
             if url.path == "/v1/haze-calibration":
                 lat, lon = float(q["lat"][0]), float(q["lon"][0])
@@ -1423,6 +1457,7 @@ def main(argv=None):
     if cfg["ensemble"].get("enabled"):
         Handler.ensemble = EnsembleStore(cfg)
     Handler.lightpol = light_pollution.LightPollution(cfg)
+    Handler.lightpol.background = True             # a missing atlas tile: 503 "computing" rather than a long wait
     Handler.areas = areas.AreaIndex(areas_path(cfg))
     log.info("%d official areas from %s", len(Handler.areas), Handler.areas.path)
     srv = APIServer((cfg["api"]["host"], int(cfg["api"]["port"])), Handler, cfg["api"].get("max_threads", 64))

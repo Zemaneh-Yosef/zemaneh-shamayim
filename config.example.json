@@ -237,6 +237,7 @@
     "dir": "",
     "file": "lp_{row}_{col}_lerc.tif",
     "url": "https://raw.githubusercontent.com/astertaylor/halakhic_calc/main/data/lp_{row}_{col}.tif",
+    "answer_within_s": 8.0,
     "convert": {
       "compress": "LERC_ZSTD",
       "max_z_error": 0.001

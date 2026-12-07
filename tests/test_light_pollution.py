@@ -346,6 +346,92 @@ def check_server(tmp: Path):
     print("server ok")
 
 
+def check_background(tmp: Path):
+    """The server's mode (background downloads): a tile still to be fetched answers 503 "computing" with an
+    estimate at once, asking again joins the same download, then the answer is served (with an ETag that a
+    revalidation answers 304); a failed download is reported once, then tried again."""
+    import time
+
+    class Slow(SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            time.sleep(1.0)                                # stands for a large tile on a slow link
+            super().do_GET()
+
+    remote = ThreadingHTTPServer(("127.0.0.1", 0), partial(Slow, directory=str(tmp / "remote")))
+    threading.Thread(target=remote.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{remote.server_address[1]}/lp_{{row}}_{{col}}.tif"
+    (tmp / "bgdata").mkdir()
+    cfg_path = tmp / "bg.json"
+    cfg_path.write_text(json.dumps({"data_dir": str(tmp / "bgdata"), "regions": [], "api": {"max_abs_lat": None},
+                                    "light_pollution": {"dir": str(tmp / "bg"), "file": "lp_{row}_{col}.tif",
+                                                        "url": url, "convert": {}, "answer_within_s": 0.2}}))
+    cfg = load_config(str(cfg_path))
+    serve.Handler.store = serve.Store(cfg)
+    serve.Handler.horizons = None
+    lp = lpm.LightPollution(cfg)
+    lp.background = True
+    assert lp.tile_s == lpm.TILE_S
+    serve.Handler.lightpol = lp
+    serve.Handler.areas = areas.AreaIndex(tmp / "areas.sqlite")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def call(u, headers=None):
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(base + u, headers=headers or {}))
+            return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    u = "/v1/light-pollution?lat=31.7767&lon=60.0"         # tile (1, 7): only on the remote
+    t0 = time.monotonic()
+    code, h, body = call(u)
+    ans = json.loads(body)
+    assert code == 503 and ans["computing"] and ans["etaS"] >= 1 and 3 <= ans["retryAfterS"] <= 60, (code, ans)
+    assert time.monotonic() - t0 < 0.9, "answered before the download finished"
+    assert h["Retry-After"] == str(ans["retryAfterS"]) and h["Cache-Control"] == "no-store", dict(h)
+    assert ans["work"] == {"atlasTiles": 1}, ans
+    code, _, body = call(u)                                # joins the same download
+    assert code == 503 and len(lp.jobs) == 1, (code, body)
+    for _ in range(100):
+        if not lp.jobs:
+            break
+        time.sleep(0.05)
+    code, h, body = call(u)
+    assert code == 200 and json.loads(body)["coverage"], (code, body)
+    assert (tmp / "bgdata" / "light-pollution-timing.json").exists()
+    assert 0.5 < lpm.LightPollution(cfg).tile_s < 30, "the download's time is the next estimate"
+    etag = h["ETag"]
+    assert etag and h["Vary"] == "Accept-Encoding", dict(h)
+    code, h2, body = call(u, {"If-None-Match": etag})
+    assert code == 304 and not body and h2["ETag"] == etag and "max-age" in h2["Cache-Control"], (code, dict(h2))
+    code, _, _ = call(u, {"If-None-Match": '"other"'})
+    assert code == 200
+    # gzip and plain are different bytes, so different tags
+    code, hg, _ = call(u, {"Accept-Encoding": "gzip"})
+    assert code == 200 and hg["ETag"] != etag and hg["Content-Encoding"] == "gzip"
+    assert call(u, {"Accept-Encoding": "gzip", "If-None-Match": hg["ETag"]})[0] == 304
+    # a tile the remote does not have: the failure is reported once, then the next request tries again
+    bad = "/v1/light-pollution?lat=0&lon=0"
+    assert call(bad)[0] == 503
+    for _ in range(100):
+        if all(j["done"].is_set() for j in lp.jobs.values()):
+            break
+        time.sleep(0.05)
+    code, _, body = call(bad)
+    assert code == 503 and "HTTP 404" in json.loads(body)["error"], body
+    assert not lp.jobs
+    code, _, body = call(bad)
+    assert code == 503 and json.loads(body)["computing"], body
+    srv.shutdown()
+    remote.shutdown()
+    print("background downloads ok")
+
+
 def main():
     # the server keeps the atlas tiles open: Windows can't delete them while this process runs
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
@@ -366,6 +452,7 @@ def main():
         check_files(tmp)
         check_correction(tmp)
         check_server(tmp)
+        check_background(tmp)
     print("all light-pollution tests passed")
 
 

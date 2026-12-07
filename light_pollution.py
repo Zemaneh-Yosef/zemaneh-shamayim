@@ -26,6 +26,11 @@ deleted; the conversion is checked (same grid, every pixel within max_z_error) b
 anything. Without convert, a download is kept as is under the URL's own file name. Either way a folder of
 your own copies that leaves out some tiles is completed.
 
+In the server (`background` set), a tile still to be downloaded is fetched in a thread of its own and the
+lookup raises AtlasPending at once rather than waiting the download out inside a request: serve.py waits
+light_pollution.answer_within_s for it and past that answers 503 "computing" with an estimate (eta(), from
+how long a tile took here before).
+
 How much loss is acceptable: what the nightfall model sees is the total sky brightness (artificial +
 natural 0.174 mcd/m^2 + twilight), so an absolute error of 0.001 mcd/m^2 is at most 0.57% of it (at a
 pristine site), and far less where light pollution matters. In calc_time.py's nightfall, 1% of the
@@ -50,6 +55,7 @@ import json
 import logging
 import math
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
@@ -67,6 +73,18 @@ PX = 0.008333330000000002       # pixel size, deg (30")
 ROWS, COLS = 17406, 43200
 TILE = 4096
 BOTTOM = TOP - ROWS * PX        # -59.9958
+
+TILE_S = 60.0                   # a tile's download and conversion, until one has been timed here
+
+
+class AtlasPending(Exception):
+    """An atlas tile this lookup needs is being downloaded in the background (LightPollution.background):
+    ask again once it is here. Neither a FileNotFoundError nor a RuntimeError, so nothing treats it as a
+    tile that is missing for good."""
+
+    def __init__(self, name: str):
+        self.name = name
+        super().__init__(f"light-pollution tile {name} is being downloaded")
 
 NATURAL_MCD_M2 = 0.174          # natural zenith brightness the atlas is referred to (22.0 mag/arcsec^2)
 SOURCE = ("Falchi et al. 2016, The new world atlas of artificial night sky brightness "
@@ -247,7 +265,9 @@ class Calibration:
             if m["artificialMcdM2"] <= 0 or m["year"] <= base + 1:
                 continue
             try:
-                atlas = lp.point(m["lat"], m["lon"])["atlasMcdM2"]
+                # the fit is kept until the readings change, so it waits for the tiles it reads (as before
+                # background downloads) rather than leaving out the readings whose tile is on its way
+                atlas = lp.point(m["lat"], m["lon"], foreground=True)["atlasMcdM2"]
             except (FileNotFoundError, RuntimeError):
                 continue                              # its atlas tile is not here
             if atlas < self.min_atlas:
@@ -414,6 +434,17 @@ class LightPollution:
         self.datasets: dict = {}                          # (tr, tc) -> (dataset, lock)
         self.downloading: dict = {}                       # name -> lock
         self.memo: OrderedDict = OrderedDict()
+        # the server's mode: a tile still to be downloaded is fetched in its own thread and the lookup raises
+        # AtlasPending at once (see the module doc); off (the command line, prebuilds): fetched in the caller
+        self.background = False
+        self.answer_within_s = float(lp.get("answer_within_s", 8.0))
+        self.jobs: dict = {}                              # name -> background download (see fetch_later)
+        self.local = threading.local()                    # .foreground: this thread waits for its downloads
+        self.timing_file = Path(cfg["data_dir"]) / "light-pollution-timing.json"
+        try:
+            self.tile_s = float(json.loads(self.timing_file.read_text())["tile"])
+        except (OSError, ValueError, KeyError, TypeError):
+            self.tile_s = TILE_S
 
     # --- tiles -----------------------------------------------------------------------------------
     def name(self, tr: int, tc: int) -> str:
@@ -422,6 +453,23 @@ class LightPollution:
     def path(self, tr: int, tc: int) -> Path:
         """The tile's file: `file` in dir; else one downloaded earlier from `url` (converted now, if convert
         is set); else download it now (converted, or kept under the URL's own file name)."""
+        name = self.name(tr, tc)
+        f = self.dir / name
+        if f.exists():
+            return f
+        if not self.url:
+            raise FileNotFoundError(f"light-pollution tile {name} is not in {self.dir} (downloads disabled)")
+        url = self.url.format(file=name, row=tr * TILE, col=tc * TILE)
+        raw = self.dir / Path(urlparse(url).path).name
+        if raw.exists() and raw != f and not self.convert:
+            return raw
+        if self.background and not getattr(self.local, "foreground", False):
+            self.fetch_later(tr, tc)
+            raise AtlasPending(name)
+        return self.fetch(tr, tc)
+
+    def fetch(self, tr: int, tc: int) -> Path:
+        """path(), downloading (and converting) the tile here if it is missing."""
         name = self.name(tr, tc)
         f = self.dir / name
         if f.exists():
@@ -461,6 +509,74 @@ class LightPollution:
             finally:
                 tmp.unlink(missing_ok=True)
             return f
+
+    def fetch_later(self, tr: int, tc: int) -> dict:
+        """Starts the tile's download (fetch) in a thread of its own, once; the job: done (an Event), error,
+        started. A finished download leaves the file, so its job is dropped; a failed one is kept (with its error)
+        until a request has reported it, or for a minute."""
+        name = self.name(tr, tc)
+        now = time.monotonic()
+        with self.lock:
+            job = self.jobs.get(name)
+            if job is not None and job["done"].is_set() and now - job["finished"] > 60:
+                job = None                                # an old failure: try again
+            if job is None:
+                job = {"done": threading.Event(), "error": None, "started": now, "finished": 0.0}
+                self.jobs[name] = job
+                threading.Thread(target=self._fetch_job, args=(name, job, tr, tc), name=f"atlas-{name}",
+                                 daemon=True).start()
+        return job
+
+    def _fetch_job(self, name: str, job: dict, tr: int, tc: int) -> None:
+        try:
+            self.fetch(tr, tc)
+            self.learn((time.monotonic() - job["started"]))
+        except Exception as e:                            # handed to the request that waits for it
+            if not isinstance(e, (RuntimeError, FileNotFoundError)):
+                log.exception("light-pollution tile %s", name)
+            job["error"] = e
+        job["finished"] = time.monotonic()
+        job["done"].set()
+        if job["error"] is None:
+            with self.lock:
+                if self.jobs.get(name) is job:
+                    del self.jobs[name]
+
+    def job(self, name: str) -> dict | None:
+        with self.lock:
+            return self.jobs.get(name)
+
+    def forget(self, name: str, job: dict) -> None:
+        """A failed download, once reported: the next request tries again."""
+        with self.lock:
+            if self.jobs.get(name) is job:
+                del self.jobs[name]
+
+    def learn(self, seconds: float) -> None:
+        """A tile's download and conversion took this long: the estimate for the next (moving average; the first
+        measurement replaces the default), kept in <data_dir>/light-pollution-timing.json."""
+        with self.lock:
+            first = not self.timing_file.exists()
+            self.tile_s = seconds if first else 0.7 * self.tile_s + 0.3 * seconds
+            v = self.tile_s
+        try:
+            self.timing_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.timing_file.with_name(self.timing_file.name + ".tmp")
+            tmp.write_text(json.dumps({"tile": round(v, 2)}))
+            tmp.replace(self.timing_file)
+        except OSError as e:
+            log.warning("could not save %s: %s", self.timing_file, e)
+
+    def eta(self, name: str) -> tuple[float, dict]:
+        """Seconds tile `name` should still take, and the work behind it: the tiles being downloaded."""
+        now = time.monotonic()
+        with self.lock:
+            busy = [j for j in self.jobs.values() if not j["done"].is_set()]
+            job = self.jobs.get(name)
+        elapsed = now - job["started"] if job is not None else 0.0
+        # never "done" while it still runs: past the estimate, a share of the time it has taken so far
+        left = max(1.0, self.tile_s - elapsed, 0.15 * self.tile_s, 0.25 * elapsed if elapsed > self.tile_s else 0.0)
+        return left, {"atlasTiles": max(1, len(busy))}
 
     def convert_file(self, src: Path, dst: Path) -> None:
         """Re-compress src into dst with the `convert` creation options; dst is written only once the
@@ -550,9 +666,17 @@ class LightPollution:
                 self.memo.popitem(last=False)
         return res
 
-    def point(self, lat: float, lon: float) -> dict:
+    def point(self, lat: float, lon: float, foreground: bool = False) -> dict:
+        """foreground: wait for a tile still to be downloaded even in the server's background mode."""
         lat, lon = round(lat, 5), round(lon, 5)
-        return self._memo(("p", lat, lon), lambda: self._point(lat, lon))
+        if not foreground:
+            return self._memo(("p", lat, lon), lambda: self._point(lat, lon))
+        was = getattr(self.local, "foreground", False)
+        self.local.foreground = True
+        try:
+            return self._memo(("p", lat, lon), lambda: self._point(lat, lon))
+        finally:
+            self.local.foreground = was
 
     def _point(self, lat: float, lon: float) -> dict:
         """The atlas pixel as it is (2014 data, no correction)."""

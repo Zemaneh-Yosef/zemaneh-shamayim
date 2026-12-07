@@ -553,6 +553,12 @@ like the value) and `point` (the point's own answer, as above). A point in no kn
 cap, or one smaller than a pixel gets the point's value with `area: null` and an `areaNote`. Outside the
 atlas (north of 85.05° N, south of 60.00° S) the answer is 0 with `"coverage": false` and `"pixel": null`.
 
+A place whose atlas tile the server has not downloaded yet (`light_pollution.url` set) has it fetched in the
+background: the request waits `light_pollution.answer_within_s` (8 s) for it, and past that the answer is 503
+`{"computing": true, "etaS", "retryAfterS"}` with a `Retry-After` header, as for a first horizon. The estimate
+is how long a tile's download and conversion took on this server (kept in
+`<data_dir>/light-pollution-timing.json`; 60 s until one was timed); asking again joins the same download.
+
 `pixel` is the atlas pixel the point's value was read from (`row`, `col` on the 30″ grid and its centre's
 `lat`, `lon`). The atlas is the same everywhere on a pixel, so a client may reuse a point answer for any fix
 on the same pixel, by comparing `pixel` rather than copying the atlas's grid constants.

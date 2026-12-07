@@ -121,6 +121,9 @@ DEFAULT_CONFIG = {
         # then the original deleted). Lossy LERC: ~13% of the original size; max_z_error is in mcd/m^2.
         # {} = keep downloads as they come, under the URL's own file name.
         "convert": {"compress": "LERC_ZSTD", "max_z_error": 0.001},
+        # the server downloads a missing tile in the background; a request waits this long for it, then is
+        # answered 503 {"computing": true, "etaS", "retryAfterS"} (asking again joins the same download)
+        "answer_within_s": 8.0,
         # Bringing the 2014 atlas to today. Sky-meter readings (a JSON file, see sky-measurements.example.json)
         # within radius_km of a place, or inside its area, calibrate it there; elsewhere the measured growth of
         # skyglow since the atlas (Kyba et al. 2023) is applied. "trend": {} = the atlas as it is.
