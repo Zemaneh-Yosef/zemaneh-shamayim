@@ -44,7 +44,8 @@ point in no known area (or in one over terrain.max_area_radius_km) gets the requ
 
 /v1/light-pollution returns the artificial zenith sky brightness for the star-visibility nightfall model
 (light_pollution.py): the Falchi et al. 2016 world atlas (2014 satellite data) brought to `year` (default
-this year) by sky-meter readings nearby, else by the measured growth of skyglow since then; at the point,
+this year) by sky-meter readings nearby, else by the place's own change in night lights seen from orbit
+(build_sky_change.py), else by the measured growth of skyglow since then; at the point,
 or with area=auto / bbox the `percentile` (default light_pollution.area_percentile, 90) over every atlas
 pixel in the area.
 

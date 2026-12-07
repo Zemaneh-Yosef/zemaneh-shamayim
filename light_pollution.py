@@ -150,6 +150,149 @@ class Trend:
         return (1.0 + self.region(lat, lon)[1]) ** (to_year - from_year)
 
 
+class SatelliteChange:
+    """Each place's own change in the light around it since the atlas, from NASA's yearly night-lights
+    composites (build_sky_change.py): a float32 GeoTIFF of the ratio of the latest year's skyglow-weighted
+    radiance to the base year's, tagged BASE_YEAR, DATA_YEAR and SOURCE. A missing file, or a place it
+    has no value for, gives None (the next correction is used)."""
+
+    def __init__(self, path: Path, enabled: bool = True):
+        self.path = Path(path)
+        self.enabled = enabled
+        self.lock = threading.Lock()
+        self.ds = None
+        self.stamp = None
+        self.base = self.year = None
+        self.source = ""
+
+    def _open(self):
+        """The dataset, reopened when the file is rebuilt; None if there is none."""
+        try:
+            st = self.path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            stamp = None
+        with self.lock:
+            if stamp != self.stamp:
+                if self.ds is not None:
+                    self.ds.close()
+                self.ds, self.stamp = None, stamp
+                if stamp is not None:
+                    import rasterio
+                    ds = rasterio.open(self.path)
+                    tags = ds.tags()
+                    self.base, self.year = int(tags["BASE_YEAR"]), int(tags["DATA_YEAR"])
+                    self.source = tags.get("SOURCE", "")
+                    self.ds = ds
+                    log.info("sky change %d-%d from %s", self.base, self.year, self.path)
+            return self.ds
+
+    def close(self) -> None:
+        with self.lock:
+            if self.ds is not None:
+                self.ds.close()
+            self.ds, self.stamp = None, None
+
+    def ratio(self, lat: float, lon: float) -> float | None:
+        """The change from BASE_YEAR to DATA_YEAR at the place."""
+        if not self.enabled:
+            return None
+        ds = self._open()
+        if ds is None:
+            return None
+        r, c = ds.index(lon, lat)
+        if not (0 <= r < ds.height and 0 <= c < ds.width):
+            return None
+        from rasterio.windows import Window
+        with self.lock:
+            v = float(ds.read(1, window=Window(c, r, 1, 1))[0, 0])
+        return v if math.isfinite(v) and v > 0 else None
+
+    def factor(self, lat: float, lon: float, from_year: float | None, to_year: float) -> float | None:
+        """From one year (None: BASE_YEAR) to another at the place's own rate (the change spread evenly over
+        its years)."""
+        f = self.ratio(lat, lon)
+        if f is None or self.year == self.base:
+            return None
+        return f ** ((to_year - (self.base if from_year is None else from_year)) / (self.year - self.base))
+
+
+class Calibration:
+    """How much faster skies brightened than the satellite saw, fitted from the sky-meter readings: per
+    region (the trend's boxes, else the world), the median over bright readings of
+        ln(measured / (atlas x satellite change to the reading's date)) / (years since the atlas),
+    as a rate. Satellites miss most of the blue of white LEDs and light sent sideways, so on its own the
+    change seen from orbit understates growth; the readings say by how much. Only readings where the atlas
+    is at least min_atlas mcd/m^2 count: at darker sites the natural sky (airglow, brighter near solar
+    maximum) dominates the reading and would pass for artificial growth. A region with fewer than
+    min_readings such readings uses the world's rate. Refitted when the readings or the change map change."""
+
+    def __init__(self, lp: "LightPollution", cfg: dict | None):
+        cfg = cfg or {}
+        self.lp = lp
+        self.enabled = bool(cfg.get("enabled", True))
+        self.min_atlas = float(cfg.get("min_atlas", 1.0))
+        self.min_readings = int(cfg.get("min_readings", 30))
+        self.lock = threading.Lock()
+        self.key = None
+        self.fit: dict | None = None
+
+    def _fit(self) -> dict | None:
+        lp, ch = self.lp, self.lp.change
+        if ch.year is None or ch.year == ch.base:
+            return None
+        base = lp.trend.base
+        groups: dict = {}
+        for m in lp.measurements.items:
+            if m["artificialMcdM2"] <= 0 or m["year"] <= base + 1:
+                continue
+            try:
+                atlas = lp.point(m["lat"], m["lon"])["atlasMcdM2"]
+            except (FileNotFoundError, RuntimeError):
+                continue                              # its atlas tile is not here
+            if atlas < self.min_atlas:
+                continue
+            sat = ch.factor(m["lat"], m["lon"], None, m["year"])
+            if sat is None:
+                continue
+            k = math.log(m["artificialMcdM2"] / (atlas * sat)) / (m["year"] - base)
+            groups.setdefault(lp.trend.region(m["lat"], m["lon"])[0], []).append(k)
+        every = [k for v in groups.values() for k in v]
+        if len(every) < self.min_readings:
+            return None
+        world = math.expm1(float(np.median(every)))
+        regions = {name: {"rate": round(math.expm1(float(np.median(v))), 4), "readings": len(v)}
+                   for name, v in groups.items() if len(v) >= self.min_readings and name != "world"}
+        log.info("satellite calibration from %d readings: world %+.3f/yr, %s", len(every), world,
+                 ", ".join(f"{n} {r['rate']:+.3f}" for n, r in regions.items()))
+        return {"world": {"rate": round(world, 4), "readings": len(every)}, "regions": regions,
+                "baseYear": base, "minAtlasMcdM2": self.min_atlas}
+
+    def current(self) -> dict | None:
+        if not self.enabled:
+            return None
+        self.lp.measurements.refresh()
+        self.lp.change._open()
+        key = (tuple(sorted(self.lp.measurements.stamps.items(), key=lambda kv: str(kv[0]))), self.lp.change.stamp)
+        with self.lock:
+            if key != self.key:
+                self.fit, self.key = self._fit(), key
+            return self.fit
+
+    def rate(self, lat: float, lon: float):
+        """(rate per year, region name, readings) or None."""
+        fit = self.current()
+        if fit is None:
+            return None
+        name = self.lp.trend.region(lat, lon)[0]
+        r = fit["regions"].get(name)
+        return (r["rate"], name, r["readings"]) if r else (fit["world"]["rate"], "world", fit["world"]["readings"])
+
+    def factor(self, lat: float, lon: float, from_year: float, to_year: float) -> float:
+        r = self.rate(lat, lon)
+        return 1.0 if r is None else (1.0 + r[0]) ** (to_year - from_year)
+
+
 class Measurements:
     """Sky-meter readings: {"measurements": [{"lat", "lon", "date": "YYYY-MM-DD", "sqm": mag/arcsec^2
     (or "artificialMcdM2"), "note"}]}, taken at the zenith on clear, moonless nights after astronomical
@@ -258,11 +401,14 @@ class LightPollution:
         self.percentile = float(lp.get("area_percentile", 90.0))
         self.max_radius_km = float(lp.get("max_radius_km", 30.0))
         self.trend = Trend(lp.get("trend"))
+        ch = lp.get("change") or {}
+        self.change = SatelliteChange(ch.get("file") or self.dir / "sky-change.tif", bool(ch.get("enabled", True)))
         self.sky_factor = float(lp.get("sky_average_factor", SKY_AVERAGE_FACTOR))
         meas = lp.get("measurements") or {}
         self.measurements = Measurements([meas.get("file") or Path(cfg["data_dir"]) / "sky-measurements.json",
                                           meas.get("globe_at_night_file") or Path(cfg["data_dir"]) / "sky-measurements-gan.json"])
         self.meas_radius_km = float(meas.get("radius_km", 15.0))
+        self.calibration = Calibration(self, ch.get("calibration"))
         self.ua = f"zmanim-sky-server/0.1 ({cfg.get('contact') or 'no contact'})"
         self.lock = threading.Lock()
         self.datasets: dict = {}                          # (tr, tc) -> (dataset, lock)
@@ -419,14 +565,23 @@ class LightPollution:
         return {"lat": lat, "lon": lon, "coverage": True, "atlasMcdM2": round(v, 4),
                 "pixel": {"row": rc[0], "col": rc[1], "lat": round(plat, 5), "lon": round(plon, 5)}}
 
+    def carry(self, lat: float, lon: float, from_year: float, to_year: float) -> float:
+        """A brightness's change from one year to another: at the place's own rate seen from orbit (with the
+        calibration's extra rate), else the regional trend (1 if that is off)."""
+        f = self.change.factor(lat, lon, from_year, to_year)
+        if f is None:
+            return self.trend.factor(lat, lon, from_year, to_year)
+        return f * self.calibration.factor(lat, lon, from_year, to_year)
+
     def correction(self, lat: float, lon: float, year: float, area=None):
         """(function atlas mcd/m^2 -> today's estimate, description). Sky-meter readings nearby win; else the
-        regional trend from the atlas year; else the atlas as it is."""
+        place's own change seen from orbit since the atlas; else the regional trend from the atlas year; else
+        the atlas as it is."""
         used = []
         for m in self.measurements.select(lat, lon, self.meas_radius_km, area):
             atlas = self.point(m["lat"], m["lon"])["atlasMcdM2"]
             # carried from the reading's date to the middle of `year`
-            meas = m["artificialMcdM2"] * self.trend.factor(m["lat"], m["lon"], m["year"], year + 0.5)
+            meas = m["artificialMcdM2"] * self.carry(m["lat"], m["lon"], m["year"], year + 0.5)
             # compared as TOTAL brightness (natural included): stable at dark sites, proportional in towns
             used.append({**{k: m[k] for k in ("lat", "lon", "date", "sqm", "note") if k in m},
                          "measuredMcdM2": round(m["artificialMcdM2"], 4), "atlasMcdM2": atlas,
@@ -440,8 +595,29 @@ class LightPollution:
                      "count": len(used), "radiusKm": self.meas_radius_km,
                      "note": "median ratio of measured to atlas total sky brightness of the readings within "
                              "radiusKm (or inside the area), applied to the atlas"
-                             + ("; readings from other years carried to this year by the regional trend"
-                                if self.trend.enabled else "")})
+                             + "; readings from other years carried to this year at the place's rate seen from "
+                               "orbit (or the regional trend where there is none)"})
+        f = self.change.factor(lat, lon, None, year)
+        if f is not None:
+            ch = self.change
+            seen = f
+            cal = self.calibration.rate(lat, lon)
+            if cal is not None:
+                f *= (1.0 + cal[0]) ** (year - self.trend.base)
+            return (lambda v: v * f,
+                    {"method": "satellite", "year": year, "factor": round(f, 4), "satelliteFactor": round(seen, 4),
+                     "change": round(ch.ratio(lat, lon), 4), "baseYear": ch.base, "dataYear": ch.year,
+                     "ratePerYear": round(ch.ratio(lat, lon) ** (1 / (ch.year - ch.base)) - 1, 4),
+                     "extrapolated": year > ch.year + 1, "source": ch.source,
+                     **({"calibration": {"ratePerYear": cal[0], "region": cal[1], "readings": cal[2],
+                                         "fromYear": self.trend.base}} if cal else {}),
+                     "note": "the change in the light around the place seen from orbit (weighted as skyglow spreads, "
+                             "out to 200 km), carried past the data at the same rate"
+                             + ("; times the extra growth sky-meter readings show over what the satellite saw in "
+                                "the region (satellites miss most of the blue of white LEDs and light sent "
+                                "sideways), fitted from the readings" if cal else
+                                ". Satellites miss light sent sideways and the blue of white LEDs, so this "
+                                "understates growth where lights went to LEDs")})
         if self.trend.enabled:
             region, rate = self.trend.region(lat, lon)
             f = self.trend.factor(lat, lon, self.trend.base, year)

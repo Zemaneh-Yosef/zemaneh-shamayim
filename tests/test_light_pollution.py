@@ -277,6 +277,9 @@ def check_server(tmp: Path):
     cfg_path = tmp / "srv.json"
     cfg_path.write_text(json.dumps({"data_dir": str(tmp / "data"), "areas": {"file": str(tmp / "areas.sqlite")},
                                     "regions": [],
+                                    # no latitude limit, so the atlas's own northern edge (85 N) is reached
+                                    # (the limit itself is tested in test_e2e.py)
+                                    "api": {"max_abs_lat": None},
                                     "light_pollution": {"dir": str(tmp / "orig"), "file": "lp_{row}_{col}.tif",
                                                         "url": ""}}))
     cfg = load_config(str(cfg_path))

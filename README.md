@@ -151,7 +151,7 @@ All the Python files sit at the top level and share `config.json` (or the file i
 | `terrain_tiles.py`, `cesium_terrain.py` | the terrain as web-map tiles and as Cesium quantized-mesh, for the 3D view |
 | **Areas and the night sky** | |
 | `areas.py`, `build_areas.py` | official areas: the lookup, and building `areas.sqlite` for the whole world |
-| `light_pollution.py`, `build_sky_measurements.py` | sky brightness from the World Atlas, and Globe at Night's meter readings |
+| `light_pollution.py`, `build_sky_measurements.py`, `build_sky_change.py` | sky brightness from the World Atlas, Globe at Night's meter readings, and each place's change since the atlas from NASA's yearly night lights |
 | `haze_calibration.py` | the CAMS haze factor from AERONET stations |
 | `cdn.py` | caching headers and Cloudflare purges |
 | **Validation only** | |
@@ -695,6 +695,7 @@ for t in tests/test_*.py; do python3 "$t" > /dev/null 2>&1 || echo "FAILED: $t";
 | `test_areas.py` | build_areas.py (whole countries, the municipal and finer geoBoundaries levels, the big sources streamed, `--only`, a failed source keeping a country's areas, a killed build resumed), the lookup by both rules, `area=auto` / `finest` (with and without `outline=1`), a rebuilt file swapped in |
 | `test_light_pollution.py` (rasterio) | the light-pollution lookup on synthetic atlas tiles (pixel indices against the tiles' georeferencing, reads across tile edges, area masks and percentiles, LERC copies, downloads filling gaps, conversion on download, the HTTP endpoint) |
 | `test_sky_measurements.py` | build_sky_measurements.py's filters on made-up Globe at Night rows, and the Moon |
+| `test_sky_change.py` (rasterio, h5py) | build_sky_change.py's skyglow kernel and convolution (across the date line), a synthetic NASA tile and raster, and the server's "satellite" correction (rates, extrapolation, readings carried, fallback to the trend) and its calibration by the readings (bright sites only, per region, refitted when the readings change) |
 | `test_climate_envelope.py` | the climate envelope on synthetic NOAA long-term means (each cell's range against the synthetic pattern, land carried to sea level, places without data, the endpoint's 200 / 400 / 404 / 503) |
 | `test_haze_calibration.py` | the AERONET / CAMS calibration on a fake AERONET file and CAMS series (500 -> 550 nm, resuming, the factor's falloff, the endpoint) |
 | `test_terrain_tiles.py` | `/v1/terrain-tiles` on a synthetic 1″ tile (heights at the pixel centres, the quarter-metre Paeth-filtered Terrarium encoding, the disk cache and its revisions, re-encoding the previous format, 404s with and without `pending`) |

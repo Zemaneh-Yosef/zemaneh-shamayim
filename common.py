@@ -127,6 +127,17 @@ DEFAULT_CONFIG = {
         # file: your own readings (default <data_dir>/sky-measurements.json); globe_at_night_file: Globe at Night's,
         # written by build_sky_measurements.py (default <data_dir>/sky-measurements-gan.json)
         "measurements": {"file": "", "globe_at_night_file": "", "radius_km": 15.0},
+        # Each place's own change since the atlas, seen from orbit (build_sky_change.py: NASA's yearly
+        # night-lights composites, the light around the place weighted as skyglow spreads). Where the file has a
+        # value it replaces the regional trend below (readings nearby still win), and it carries readings to
+        # this year. file: default <dir>/sky-change.tif; source "nasa" needs an Earthdata token
+        # (EARTHDATA_TOKEN or earthdata_token), "lpm" uses lightpollutionmap.info's copies.
+        # calibration: the extra growth the sky-meter readings show over what the satellite saw, fitted per
+        # region from readings where the atlas is at least min_atlas mcd/m^2 (a region with fewer than
+        # min_readings uses the world's); "enabled": false = the satellite's change as it is.
+        "change": {"enabled": True, "file": "", "work_dir": "", "base_year": 2014, "source": "nasa",
+                   "radius_km": 200.0, "floor_nw": 0.5, "earthdata_token": "",
+                   "calibration": {"enabled": True, "min_atlas": 1.0, "min_readings": 30}},
         "trend": {
             "base_year": 2014, "data_until": 2022, "rate": 0.096,
             "regions": [

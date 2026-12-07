@@ -244,6 +244,18 @@
       "file": "",
       "radius_km": 15.0
     },
+    "change": {
+      "enabled": true,
+      "file": "",
+      "source": "nasa",
+      "radius_km": 200.0,
+      "floor_nw": 0.5,
+      "calibration": {
+        "enabled": true,
+        "min_atlas": 1.0,
+        "min_readings": 30
+      }
+    },
     "trend": {
       "base_year": 2014,
       "data_until": 2022,

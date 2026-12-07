@@ -575,7 +575,7 @@ from 2011 to 2022 (10.4% in North America, 6.5% in Europe), against ~2% seen fro
    `<data_dir>/sky-measurements.json`) within `measurements.radius_km` (15) of the place, or inside its
    area. For each reading the measured total brightness (artificial + natural) is divided by the atlas's
    at that spot; the median ratio is applied to the atlas. Readings from other years are carried to `year`
-   by the trend. See `sky-measurements.example.json` for the format; it holds the Ramon Crater dark-sky
+   at the place's rate seen from orbit (step 2), or by the trend where there is none. See `sky-measurements.example.json` for the format; it holds the Ramon Crater dark-sky
    park's 12 monitoring sites (2020). Globe at Night's public sky-meter readings are read beside your own
    (`measurements.globe_at_night_file`, default `<data_dir>/sky-measurements-gan.json`), built once a year by
 
@@ -586,11 +586,47 @@ from 2011 to 2022 (10.4% in North America, 6.5% in Europe), against ~2% seen fro
    which keeps the readings taken on a clear night with the Sun 18 degrees down and the Moon below the
    horizon (2020-2025: ~3,600 readings worldwide, most in North America and Europe; 28 within 15 km of
    Lakewood, NJ, one of Jerusalem). Data: [globeatnight.org](https://globeatnight.org), NSF NOIRLab, CC BY 4.0.
-2. `"method": "trend"`: the atlas times (1 + rate)^(year − 2014), rate by region (`light_pollution.trend`;
+2. `"method": "satellite"`: the place's own change since the atlas, seen from orbit. `build_sky_change.py`
+   takes NASA's Black Marble yearly night-lights composites (VNP46A4, Suomi NPP, CC0) for 2014 and the latest
+   year, averages each onto a 1/40° grid, spreads every cell's light as skyglow spreads (Walker's law,
+   distance^−2.5, out to 200 km) and writes the ratio of the two years (`light_pollution.change.file`, default
+   `<dir>/sky-change.tif`). The atlas is multiplied by it; for years past the data, and to carry readings
+   in step 1 to `year`, the same change is spread evenly over its years (the place's own rate per year;
+   `"extrapolated": true` more than a year past the data). Built once a year:
+
+   ```sh
+   sudo -u zmanim-sky EARTHDATA_TOKEN=... venv/bin/python build_sky_change.py [--year 2025]
+   ```
+
+   NASA's archive (LAADS DAAC, ~50 GB a year, read one 10° file at a time and not kept) needs a free
+   Earthdata login: a token from urs.earthdata.nasa.gov ("Generate Token"). The yearly 1/40° averages are
+   kept (`sky-change-work/`, ~0.4 GB a year), so later runs download only the new year; the convolution
+   takes a few minutes. `--source lpm` reads lightpollutionmap.info's single-file copies instead (~0.9 GB a
+   year, no login, no stated licence; from 2020 they are NOAA-20's VJ146A4, calibrated a little differently
+   from 2014's Suomi NPP).
+
+   What it misses: satellites see light sent up, not the light sent sideways that makes most skyglow, and are
+   blind below 500 nm, where white LEDs emit, so a city that changed to LEDs can look dimmer from orbit while
+   its sky got brighter (the ~2%/yr against ~10%/yr above). So the readings of step 1 also calibrate it
+   (`light_pollution.change.calibration`): for every reading where the atlas is at least 1 mcd/m² the server
+   takes ln(measured / (atlas × the satellite's change to the reading's date)) / (years since 2014), and the
+   median per region (the trend's boxes, else the world; 30 readings at least) is an extra rate the change is
+   multiplied by, (1 + rate)^(year − 2014), shown as `"calibration"` in the answer. It is refitted whenever the
+   readings or the change file change. Darker sites are left out because there the natural sky dominates the
+   reading, and the airglow was brighter in 2024-25 near solar maximum, which would pass for artificial growth.
+
+   Checked on the Globe at Night readings, fitted on half the places (alternating ½° cells) and tested on the
+   others, as the error of the predicted zenith brightness at bright sites (atlas 1-3 / 3-10 mcd/m²; median,
+   mag/arcsec², + = predicted too dark): satellite alone +0.56 / +0.48 (typical error 0.64 / 0.67), trend −0.41
+   / −0.62 (0.59 / 0.79), calibrated satellite +0.03 / −0.11 (0.36 / 0.50). The fitted extra rates (Globe at
+   Night 2020-2025, NASA 2014-2025) were about 5.4%/yr in North America, 2.2% in Europe, 5.1% worldwide; the
+   remaining scatter is local, which is what step 1's nearby readings correct. Without the file, or where it
+   has no value, the next method is used.
+3. `"method": "trend"`: the atlas times (1 + rate)^(year − 2014), rate by region (`light_pollution.trend`;
    first box containing the point, else the worldwide 9.6%). After 2023 it is an extrapolation and says so
    (`"extrapolated": true`). The rate is for the whole sky as seen; applying it to the artificial part only
    understates it slightly. In 2026 the factor is about 3.3 in North America, 3.0 elsewhere, 2.1 in Europe.
-3. `"method": "none"` with `"trend": {}` in the config: the atlas as it is.
+4. `"method": "none"` with `"trend": {}` in the config (and no change file): the atlas as it is.
 
 Checked against measurements: at the Ramon Crater park's 12 SQM sites (2020) the atlas alone is on average
 0.20 mag/arcsec² darker than measured; with the trend the average difference is 0.00 mag, though single
