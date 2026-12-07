@@ -733,7 +733,11 @@ are rounded to a quarter metre and the rows Paeth-filtered, which makes a tile a
 (~45 KB rather than ~140 KB) and is read by any PNG decoder. Zooms 8–14 only. A tile below zoom 11 spans several
 1° tiles, so it is made only from data already on the server (computing a horizon nearby brings it) and is
 otherwise a 404 with `"pending": true` (other 404s say `false`: the server will never have that tile); the
-clients then use the AWS tiles there. Each tile is made once and kept in
+clients then use the AWS tiles there. From zoom 11 a tile may need terrain the server doesn't have yet (1° tiles to
+download or build, fine chunks to build): it is then made in the background, as a first horizon is, and a request
+waits `terrain.tile_answer_within_s` (8 s) for it; past that the answer is 503 `{"computing": true, "etaS",
+"retryAfterS"}` (the estimate from the same learned timings as a horizon's), asking again joins the same job, and
+the app stands the AWS tile in meanwhile (its ground height marked temporary until the server's arrives). Each tile is made once and kept in
 `<data_dir>/terrain-tiles/v2-<terrain signature>/` (a new signature, from changing `terrain.layers` or
 `terrain.fine`, starts a new folder; delete old ones; a tile of the previous, unfiltered format is re-encoded
 on first use). A tile's file name carries the revisions of the merged 1° tiles under it, so rebuilding one with

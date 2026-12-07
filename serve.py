@@ -426,13 +426,20 @@ class HorizonPending(Exception):
     """A horizon still being computed (in the background) when the request's wait ran out: about eta_s more
     seconds for `work` (what is left to fetch and build, and the spots to search)."""
 
-    def __init__(self, eta_s: float, work: dict):
+    def __init__(self, eta_s: float, work: dict, what: str = "the horizon is still being computed (first request for this place)"):
         self.eta_s = max(1, round(eta_s))
         # ask again around when it should be done, but not much later than a minute: an estimate can be long
         self.retry_s = int(min(60, max(3, math.ceil(eta_s))))
         self.work = work
-        super().__init__(f"the horizon is still being computed (first request for this place): about "
-                         f"{self.eta_s} s more; ask again in {self.retry_s} s")
+        super().__init__(f"{what}: about {self.eta_s} s more; ask again in {self.retry_s} s")
+
+
+class TilePending(HorizonPending):
+    """A map tile (/v1/terrain-tiles) still being made in the background (its 1" tiles downloaded or built, its fine
+    chunks built) when the request's wait ran out: answered as a horizon is, 503 "computing" with etaS / retryAfterS."""
+
+    def __init__(self, eta_s: float, work: dict):
+        super().__init__(eta_s, work, "the terrain tile is still being made (its terrain is being fetched and built)")
 
 
 class HorizonTiming:
@@ -538,6 +545,9 @@ class Horizons:
             self.tiles, own, data / "cesium-terrain", data / "aws-terrarium",
             f"{self.dem or 'srtm'}-{self.fine['sig'] if self.fine else 'nofine'}", ua)
         self.answer_within_s = float(t.get("answer_within_s", 45.0))
+        # a map tile that has to fetch or build terrain: how long its request waits before answering 503 "computing"
+        # (shorter than a horizon's: the app reads tiles with a 20 s timeout, and stands AWS in meanwhile)
+        self.tile_answer_within_s = float(t.get("tile_answer_within_s", 8.0))
         self.timing = HorizonTiming(data / "horizon-timing.json", layered_dir if self.dem else None)
         self.jobs: dict[str, dict] = {}          # key -> the computation under way (or just failed)
         self.jobs_lock = threading.Lock()
@@ -688,6 +698,85 @@ class Horizons:
         spots = 1 if not (p["bbox"] or p["radius_km"] > 0) else min(int(self.cfg["max_candidates"]), len(
             terrain.candidate_grid(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"], grid_m=p["grid_m"] or 100.0)))
         return {"tileKind": "tile" if builds else "skadi", "tiles": tiles, "fineChunks": fine, "spots": spots}
+
+    def tile_work(self, z: int, x: int, y: int) -> dict:
+        """What map tile z/x/y still needs before it can be made (file names only: nothing is fetched): the 1" tiles
+        under it to download or build, and its fine chunks to build. Below terrain_tiles.DOWNLOAD_ZOOM a tile is made
+        only from data already here, so it needs nothing (it is made at once, or is NotYet)."""
+        builds = bool(self.dem and self.tiles.layered_dir is not None and self.tiles.builder is not None)
+        if z < terrain_tiles.DOWNLOAD_ZOOM:
+            return {"tileKind": "tile" if builds else "skadi", "tiles": 0, "fineChunks": 0}
+        s, w, n, e = terrain_tiles.bounds(z, x, y)
+        tiles = 0
+        for i in range(math.floor(s), math.ceil(n)):
+            for j in range(math.floor(w), math.ceil(e)):
+                name = terrain.tile_name(i, j)
+                if builds and any((self.layers_out / f"{name}{x_}").exists() for x_ in (".npy", ".sea", ".plain")):
+                    continue
+                if not builds and any((self.tiles_folder / f"{name}{x_}").exists() for x_ in (".hgt", ".hgt.gz", ".sea")):
+                    continue
+                tiles += 1
+        fine = self.tiles.fine.missing(s, w, n, e) if self.fine and getattr(self.tiles, "fine", None) is not None else 0
+        return {"tileKind": "tile" if builds else "skadi", "tiles": tiles, "fineChunks": fine}
+
+    def tile_eta(self, z: int, x: int, y: int, job: dict | None) -> tuple[float, dict]:
+        """Seconds map tile z/x/y should still take, and the work behind the estimate: what is left at the learned
+        cost of each (HorizonTiming), less the time the job has spent on the part it began with."""
+        w = self.tile_work(z, x, y)
+        v = self.timing.v
+        left = w["tiles"] * v[w["tileKind"]] + w["fineChunks"] * v["fine"]
+        if job is None:
+            return max(1.0, left), w
+        elapsed = time.monotonic() - job["started"]
+        # never "done" while it still runs: past the estimate, a share of what is left (or of the time taken so far)
+        return max(1.0, min(left, job["est0"] - elapsed), 0.15 * left, 0.25 * elapsed if not left else 0.0), w
+
+    def map_tile(self, z: int, x: int, y: int) -> tuple[bytes, bool]:
+        """/v1/terrain-tiles' answer (terrain_tiles.TerrainTiles.get_ex). A tile whose terrain must still be fetched or
+        built is made in the background, as a first horizon is: the request waits tile_answer_within_s for it, and past
+        that raises TilePending (503 "computing", etaS, retryAfterS); asking again joins the same job."""
+        mt = self.map_tiles
+        w = self.tile_work(z, x, y)
+        if not (w["tiles"] or w["fineChunks"]):
+            return mt.get_ex(z, x, y)              # stored, or made from data already here: at once
+        jkey = f"tile-{z}/{x}/{y}"
+        now = time.monotonic()
+        with self.jobs_lock:
+            job = self.jobs.get(jkey)
+            if job is not None and job["done"].is_set() and now - job["finished"] > 300:
+                job = None                         # an old failure: try again
+            if job is None:
+                v = self.timing.v
+                job = {"done": threading.Event(), "body": None, "partial": False, "error": None, "finished": 0.0,
+                       "started": now, "est0": w["tiles"] * v[w["tileKind"]] + w["fineChunks"] * v["fine"]}
+                self.jobs[jkey] = job
+                threading.Thread(target=self._run_tile, args=(jkey, job, z, x, y), name=jkey, daemon=True).start()
+        if not job["done"].wait(self.tile_answer_within_s):
+            raise TilePending(*self.tile_eta(z, x, y, job))
+        if job["error"] is not None:
+            with self.jobs_lock:
+                if self.jobs.get(jkey) is job:
+                    del self.jobs[jkey]            # reported once; the next request tries again
+            raise job["error"]
+        return job["body"], not job["partial"]
+
+    def _run_tile(self, jkey: str, job: dict, z: int, x: int, y: int) -> None:
+        """One map tile made in its own thread; its PNG (or error) goes to `job`. A final tile is kept on disk by
+        get_ex, so the job is dropped then (later requests read the file)."""
+        final = False
+        try:
+            job["body"], final = self.map_tiles.get_ex(z, x, y)
+            job["partial"] = not final
+        except Exception as e:                     # handed to the request that waits for it
+            if not isinstance(e, (KeyError, ValueError, LookupError, RuntimeError, FileNotFoundError)):
+                log.exception("terrain tile %s failed", jkey)
+            job["error"] = e
+        job["finished"] = time.monotonic()
+        job["done"].set()
+        if job["error"] is None and final:
+            with self.jobs_lock:
+                if self.jobs.get(jkey) is job:
+                    del self.jobs[jkey]
 
     def eta(self, p: dict, job: dict | None) -> tuple[float, dict]:
         """Seconds a horizon with these params should still take, and the work behind the estimate."""
@@ -1097,7 +1186,7 @@ class Handler(BaseHTTPRequestHandler):
         # A ?v= (the terrain version of the horizon the tiles are drawn with) is not read here: it only gives each
         # terrain release its own URLs in the CDN and the clients' caches.
         try:
-            body, final = self.horizons.map_tiles.get_ex(*map(int, m.groups()))
+            body, final = self.horizons.map_tile(*map(int, m.groups()))
         except terrain_tiles.NotYet as e:
             # short cache: a missing tile appears once horizons nearby bring its data
             return self.send_json(404, {"error": str(e), "pending": True}, cache_s=3600, tags=("terrain",))

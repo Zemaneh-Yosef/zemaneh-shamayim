@@ -164,6 +164,41 @@ def run(tmp: Path):
             check(False, f"{why}: should be 404")
         except urllib.error.HTTPError as e:
             check(e.code == 404, f"{why}: 404")
+
+    print("4. a tile whose terrain must be fetched first: 503 computing with an estimate, then served")
+    zs, (xs, ys) = 13, tile_xy(13, 31.5, 36.5)             # over N31E036, not on the server yet
+    check(hz.tile_work(zs, xs, ys)["tiles"] == 1, "the missing 1-degree tile under it is counted")
+    real_get_ex, calls = hz.map_tiles.get_ex, []
+
+    def slow_get_ex(z_, x_, y_):                             # stands for downloading N31E036 (1.5 s)
+        if (tiles / "N31E036.hgt").exists():
+            return real_get_ex(z_, x_, y_)
+        calls.append((z_, x_, y_))
+        time.sleep(1.5)
+        r_ = np.arange(n)[:, None]
+        c_ = np.arange(n)[None, :]
+        (tiles / "N31E036.hgt").write_bytes(np.round(truth(32.0 - r_ / (n - 1), 36.0 + c_ / (n - 1))).astype(">i2").tobytes())
+        return real_get_ex(z_, x_, y_)
+    hz.map_tiles.get_ex = slow_get_ex
+    hz.tile_answer_within_s = 0.3
+    try:
+        try:
+            urllib.request.urlopen(f"{base}/v1/terrain-tiles/{zs}/{xs}/{ys}.png")
+            check(False, "should be 503")
+        except urllib.error.HTTPError as e:
+            ans = json.loads(e.read())
+            check(e.code == 503 and ans["computing"] and ans["etaS"] >= 1 and 3 <= ans["retryAfterS"] <= 60
+                  and e.headers["Retry-After"] == str(ans["retryAfterS"]) and "no-store" in e.headers["Cache-Control"],
+                  f"503 computing: etaS {ans['etaS']}, retryAfterS {ans['retryAfterS']}, not cached")
+        try:
+            urllib.request.urlopen(f"{base}/v1/terrain-tiles/{zs}/{xs}/{ys}.png")
+        except urllib.error.HTTPError as e:
+            check(e.code == 503, "asked again while it runs: still 503")
+        time.sleep(1.6)
+        with urllib.request.urlopen(f"{base}/v1/terrain-tiles/{zs}/{xs}/{ys}.png") as resp:
+            check(resp.headers["Content-Type"] == "image/png" and len(calls) == 1, "then served, the terrain fetched once")
+    finally:
+        hz.map_tiles.get_ex = real_get_ex
     srv.shutdown()
     print("OK")
 
