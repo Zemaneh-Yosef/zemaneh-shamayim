@@ -44,6 +44,7 @@ log = logging.getLogger("cesium_terrain")
 
 MAX_LEVEL = 13          # ~38 m between heights (65 per tile): about the 1" data's own spacing
 OWN_DATA_LEVEL = 8      # from here a tile (0.7 deg) is made from the server's data where it has it
+MAX_FETCHES = 4         # 1" tiles fetched in the background at once (a thread each)
 DOWNLOAD_LEVEL = 10     # from here (0.18 deg) a missing 1" tile is fetched in the background
 N = 65
 FORMAT_VERSION = 1
@@ -184,8 +185,22 @@ def layer_json(tiles_url: str, extra_query: str = "") -> dict:
 
 
 def decode_png_rgb(data: bytes) -> np.ndarray:
-    """An 8-bit RGB / RGBA PNG's pixels (rows x cols x channels), all five filter types."""
+    """An 8-bit RGB / RGBA PNG's pixels (rows x cols x channels), all five filter types. Pillow's decoder when it is
+    installed (milliseconds), else _decode_png_rgb (Sub and Up in numpy, Average and Paeth per byte in plain
+    Python)."""
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+    try:
+        import io
+        from PIL import Image
+    except ImportError:
+        return _decode_png_rgb(data)
+    with Image.open(io.BytesIO(data)) as im:
+        if im.mode not in ("RGB", "RGBA"):
+            raise ValueError(f"PNG mode {im.mode} not supported")
+        return np.asarray(im, dtype=np.uint8).astype(np.int32)
+
+
+def _decode_png_rgb(data: bytes) -> np.ndarray:
     i, idat, w = 8, b"", 0
     while i < len(data):
         n = int.from_bytes(data[i:i + 4], "big")
@@ -201,26 +216,28 @@ def decode_png_rgb(data: bytes) -> np.ndarray:
     raw = np.frombuffer(zlib.decompress(idat), dtype=np.uint8).reshape(hgt, 1 + w * ch)
     out = np.zeros((hgt, w * ch), dtype=np.int32)
     prev = np.zeros(w * ch, dtype=np.int32)
+    n = w * ch
     for r in range(hgt):
         f, line = raw[r, 0], raw[r, 1:].astype(np.int32)
         if f == 0:
             cur = line
         elif f == 2:
             cur = (line + prev) & 255
-        else:                                       # 1, 3, 4 depend on the pixel to the left: per pixel
-            cur = np.zeros_like(line)
-            for x in range(w * ch):
-                left = cur[x - ch] if x >= ch else 0
-                up, ul = prev[x], prev[x - ch] if x >= ch else 0
-                if f == 1:
-                    pred = left
-                elif f == 3:
-                    pred = (left + up) >> 1
+        elif f == 1:                                # Sub: a running sum along each channel
+            cur = np.cumsum(line.reshape(w, ch), axis=0).reshape(n) & 255
+        else:                                       # Average, Paeth: each byte needs the one decoded to its left
+            ln, up = line.tolist(), prev.tolist()
+            c = [0] * n
+            for x in range(n):
+                a = c[x - ch] if x >= ch else 0
+                b = up[x]
+                if f == 3:
+                    c[x] = (ln[x] + ((a + b) >> 1)) & 255
                 else:
-                    p = left + up - ul
-                    pa, pb, pc = abs(p - left), abs(p - up), abs(p - ul)
-                    pred = left if pa <= pb and pa <= pc else up if pb <= pc else ul
-                cur[x] = (line[x] + pred) & 255
+                    u = up[x - ch] if x >= ch else 0
+                    pa, pb, pc = abs(b - u), abs(a - u), abs(a + b - 2 * u)
+                    c[x] = (ln[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else u)) & 255
+            cur = np.array(c, dtype=np.int32)
         out[r], prev = cur, cur
     return out.reshape(hgt, w, ch)
 
@@ -232,6 +249,7 @@ class AwsTerrarium:
         self.folder, self.ua, self.url = Path(folder), user_agent, url
         self.cache: dict[str, np.ndarray] = {}
         self.lock = threading.Lock()
+        self.disk_low = lambda: False               # serve.py: common.DiskFloor.low (no downloads then)
 
     def tile(self, z: int, x: int, y: int) -> np.ndarray:
         key = f"{z}/{x}/{y}"
@@ -240,6 +258,8 @@ class AwsTerrarium:
                 return self.cache[key]
         f = self.folder / str(z) / str(x) / f"{y}.png"
         if not f.exists():
+            if self.disk_low():
+                raise RuntimeError("the server's disk is nearly full: no new terrain is fetched for now")
             req = urllib.request.Request(self.url.format(z=z, x=x, y=y), headers={"User-Agent": self.ua})
             try:
                 with urllib.request.urlopen(req, timeout=60) as r:
@@ -247,8 +267,9 @@ class AwsTerrarium:
             except urllib.error.URLError as e:
                 raise RuntimeError(f"AWS terrain tile {key}: {e}") from e
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.with_suffix(".part").write_bytes(data)
-            f.with_suffix(".part").replace(f)
+            part = f.with_name(f"{f.name}.{os.getpid()}-{threading.get_ident()}.part")   # two requests may race
+            part.write_bytes(data)
+            part.replace(f)
         px = decode_png_rgb(f.read_bytes()).astype(np.float64)
         h = px[..., 0] * 256 + px[..., 1] + px[..., 2] / 256 - 32768
         h = np.maximum(h, 0.0)                      # the sea bed (bathymetry) drawn as the sea's surface
@@ -298,6 +319,7 @@ class CesiumTerrain:
         self.aws = AwsTerrarium(aws_folder, user_agent)
         self.fetching: set[tuple[int, int]] = set()
         self.fetch_lock = threading.Lock()
+        self.disk_low = lambda: False               # serve.py: common.DiskFloor.low (no downloads then)
 
     def path(self, level: int, x: int, y: int) -> Path:
         return self.dir / str(level) / str(x) / f"{y}.terrain"
@@ -320,7 +342,9 @@ class CesiumTerrain:
         """Downloads (or builds) the 1" tiles under these points in the background, once."""
         for key in {(int(math.floor(a)), int(math.floor(o))) for a, o in zip(lat.ravel()[::400], lon.ravel()[::400])}:
             with self.fetch_lock:
-                if key in self.fetching:
+                # at most MAX_FETCHES at once (a thread each), and none on a nearly full disk: the rest are
+                # fetched when their tiles are asked for again
+                if key in self.fetching or len(self.fetching) >= MAX_FETCHES or self.disk_low():
                     continue
                 self.fetching.add(key)
 

@@ -228,6 +228,21 @@ reply, cached ones too. The API's thread for a computation only waits for a work
 * The API handles at most `api.max_threads` (64) requests at once. More wait in the listen backlog for a free
   thread instead of each starting one more thread that slows the rest. A request waiting for a horizon holds
   its thread for up to `terrain.answer_within_s`.
+* Requests alone cannot tie the server up. At most `terrain.max_waiting` requests (half of `api.max_threads`)
+  wait for a computation at once; more are answered 503 "computing" at once, so stored answers always find a
+  free thread. At most `terrain.max_jobs` (100) first horizons and map tiles are queued or running; past that a
+  new place is answered 503 "computing" with `retryAfterS` 30 and is not queued. With less than
+  `terrain.min_free_gb` (2) of free disk, no terrain is fetched or built on request (503), while everything
+  stored is still served. `deploy/nginx-location.conf` adds a per-address rate limit in front.
+* `/v1/path-profiles` is computed on the request's own thread, at most `api.max_profile_jobs` (8) at once; more
+  are answered 503 "computing" with `retryAfterS` 5. Answers are kept in memory (`api.profiles_cache_size`, 256,
+  for `api.profiles_cache_s`, 600 s, and only until a new forecast cycle), so the same place asked again is
+  answered at once.
+* A downloaded 1″ tile (`.hgt.gz`) is unpacked once into a `.npy` beside it, which later loads map instead of
+  gunzipping (not while the disk is under `terrain.min_free_gb`). A tile being downloaded or built no longer
+  holds up requests for tiles already in memory.
+* Light-pollution atlas tiles come from a pinned commit of halakhic_calc and are checked against their git
+  checksums (`atlas_manifest.py`) before GDAL opens them; a tile that does not match is not kept.
 
 The 503 says how long it should still take: `etaS`, from what is left (`work`: the 1″ tiles its rays cross not
 yet on disk, the fine chunks not yet built, the spots to search) times how long each takes on this server.

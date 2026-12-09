@@ -41,9 +41,13 @@ vertical speed at the horizon, 15 deg/h * cos(lat) * |sin(azimuth)|.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
+import logging
 import math
+import multiprocessing
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -212,11 +216,80 @@ def half_cells(width_km: float, s: dict) -> int:
     return int(math.ceil(reach / GRID_KM)) + 1
 
 
+class LatticeSamples:
+    """The raw heights at the world lattice's cells, each sampled once: neighbouring surfaces (20 km apart, ~500 km
+    across) share over 90% of their cells, so a run building many of them (`build`) keeps what it has sampled. Only
+    the cells asked for are sampled (no tile outside a surface is fetched for the cache's sake). A cell of a merged
+    tile that isn't settled (it could not be built, or is provisional) is sampled again next time, as without the
+    cache. A cell's coordinates can differ from the ones its surface computes in the last bit, so heights match a
+    surface built alone to far below the stored float32's precision."""
+
+    BLOCK = 64                                             # cells a side of one stored block
+
+    def __init__(self, tiles):
+        self.tiles = tiles
+        self.blocks: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}   # -> (heights, sampled)
+
+    def heights(self, band: int, row0: int, col0: int, n: int) -> np.ndarray:
+        """Heights of the n x n cells from lattice row row0 (south to north) and column col0 of a band."""
+        dlat, dlon, _ = lattice(band)
+        b = self.BLOCK
+        out = np.empty((n, n))
+        todo, rows, cols = [], [], []                      # per block: what of it is not sampled yet
+        for bi in range(row0 // b, (row0 + n - 1) // b + 1):
+            for bj in range(col0 // b, (col0 + n - 1) // b + 1):
+                blk = self.blocks.get((band, bi, bj))
+                if blk is None:
+                    blk = self.blocks[(band, bi, bj)] = (np.zeros((b, b)), np.zeros((b, b), bool))
+                r0, r1 = max(row0, bi * b), min(row0 + n, (bi + 1) * b)
+                c0, c1 = max(col0, bj * b), min(col0 + n, (bj + 1) * b)
+                inner = (slice(r0 - bi * b, r1 - bi * b), slice(c0 - bj * b, c1 - bj * b))
+                outer = (slice(r0 - row0, r1 - row0), slice(c0 - col0, c1 - col0))
+                out[outer] = blk[0][inner]
+                i, j = np.nonzero(~blk[1][inner])
+                if len(i):
+                    todo.append((blk, inner, outer, i, j))
+                    rows.append(i + r0)
+                    cols.append(j + c0)
+        if not todo:
+            return out
+        la = np.concatenate(rows) * dlat
+        lo = np.concatenate(cols) * dlon
+        h = np.asarray(self.tiles.heights(la, lo), dtype=float)
+        ok = self._settled(la, lo)
+        at = 0
+        for blk, inner, outer, i, j in todo:
+            part, good = h[at:at + len(i)], ok[at:at + len(i)]
+            at += len(i)
+            blk[0][inner][i, j] = part
+            blk[1][inner][i, j] = good
+            out[outer][i, j] = part
+        return out
+
+    def _settled(self, la: np.ndarray, lo: np.ndarray) -> np.ndarray:
+        """Which of these points' heights are final for this run."""
+        ok = np.ones(la.shape, bool)
+        d = getattr(self.tiles, "layered_dir", None)
+        if d is None or getattr(self.tiles, "builder", None) is None:
+            return ok
+        li = np.floor(la).astype(int)
+        lj = np.floor((lo + 180) % 360 - 180).astype(int)
+        keys = li * 1000 + lj
+        for key in np.unique(keys):
+            m = keys == key
+            f = d / terrain.tile_name(int(li[m][0]), int(lj[m][0]))
+            built = any(f.with_suffix(x).exists() for x in (".npy", ".sea", ".plain"))
+            if not built or f.with_suffix(".provisional").exists():
+                ok[m] = False
+        return ok
+
+
 class Surface:
     """The mountain-free land around a world-lattice node (anchor_for), in GRID_KM cells (north-south rows from
     the south, east-west columns from the west), at width_km and, for the flag, at check_km."""
 
-    def __init__(self, tiles, anchor: tuple[int, int, int], s: dict, width_km: float | None = None, non_bare=None):
+    def __init__(self, tiles, anchor: tuple[int, int, int], s: dict, width_km: float | None = None, non_bare=None,
+                 samples: LatticeSamples | None = None):
         band, row, col = anchor
         dlat, dlon, self.kx = lattice(band)
         self.anchor, self.s = anchor, s
@@ -226,7 +299,10 @@ class Surface:
         self.k = (np.arange(n) - n // 2) * GRID_KM
         la = self.lat0 + self.k[:, None] / 111.19 + 0 * self.k[None, :]
         lo = self.lon0 + 0 * self.k[:, None] + self.k[None, :] / self.kx
-        H = np.asarray(tiles.heights(la, lo), dtype=float)
+        if samples is None:
+            H = np.asarray(tiles.heights(la, lo), dtype=float)
+        else:                                              # shared with the neighbouring surfaces
+            H = samples.heights(band, row - n // 2, col - n // 2, n)
         H = sea_level(H, la, lo, s["depressions"])
         self.status, self.reason = "ok", None
         if non_bare is not None:
@@ -328,7 +404,7 @@ def _store_path(store: Path, anchor, s: dict, width_km: float | None, key_extra:
 def _save(path: Path, surf: "Surface", revs: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     meta = {"status": surf.status, "reason": surf.reason, "tiles": surf.tiles_used, "revs": revs}
-    tmp = path.with_name(path.name + ".tmp.npz")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp.npz")   # one per process: builds may run side by side
     arrays = {"z": surf.z.astype(np.float32)}
     if surf.z_check is not None:
         arrays["z_check"] = surf.z_check.astype(np.float32)
@@ -372,7 +448,7 @@ def surface_for(tiles, lat: float, lon: float, s: dict, width_km: float | None =
 
 
 def surface_at(tiles, anchor, s: dict, width_km: float | None = None, non_bare=None, key_extra: str = "",
-               store: Path | None = None, revs_fn=None) -> Surface:
+               store: Path | None = None, revs_fn=None, samples: LatticeSamples | None = None) -> Surface:
     """The surface around one lattice node: cache, store, else built."""
     key = (anchor, signature(s), width_km, key_extra)
     with _LOCK:
@@ -382,12 +458,11 @@ def surface_at(tiles, anchor, s: dict, width_km: float | None = None, non_bare=N
     path = _store_path(store, anchor, s, width_km, key_extra) if store else None
     surf = _load(path, anchor, s, width_km, revs_fn) if path and path.exists() else None
     if surf is None:
-        surf = Surface(tiles, anchor, s, width_km, non_bare)
+        surf = Surface(tiles, anchor, s, width_km, non_bare, samples)
         if path is not None:
             try:
                 _save(path, surf, revs_fn(surf.tiles_used) if revs_fn else "")
             except OSError as e:                          # a full disk costs only the next request's time
-                import logging
                 logging.getLogger("terrain_base").warning("could not store the base surface %s: %s", path, e)
     with _LOCK:
         _CACHE[key] = surf
@@ -455,9 +530,32 @@ def nodes_for(s: dict, lat: float, lon: float, radius_km: float = 0.0, bbox=None
     return sorted(out, key=lambda x: (x[0], x[1] or 0))
 
 
+_BUILD: dict = {}                                  # in a `build` process: its Horizons and shared samples
+
+
+def _build_init(config: str | None) -> None:
+    import serve                                          # noqa: PLC0415 (the server's tiles and settings)
+    from common import load_config                        # noqa: PLC0415
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    h = serve.Horizons(load_config(config), worker=True)
+    _BUILD.update(h=h, samples=LatticeSamples(h.tiles))
+
+
+def _build_one(item: tuple[tuple, float | None]) -> tuple[tuple, float | None, float, str | None]:
+    """One surface built and stored: (node, width, seconds, error)."""
+    anchor, width = item
+    h = _BUILD["h"]
+    t0 = time.monotonic()
+    try:
+        surface_at(h.tiles, anchor, h.base, width, h.non_bare, h.dem or "", h.base_store, h.base_revs,
+                   _BUILD["samples"])
+    except (OSError, RuntimeError, ValueError) as e:
+        return anchor, width, time.monotonic() - t0, str(e)
+    return anchor, width, time.monotonic() - t0, None
+
+
 def main(argv=None) -> int:
     import argparse
-    import logging
     ap = argparse.ArgumentParser(description="The base level's surfaces (see this module's docstring).")
     ap.add_argument("--config", default=None, help="config.json (default: next to this script)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -468,6 +566,8 @@ def main(argv=None) -> int:
                    help="a region (a whole country: Israel is 29.4,34.2,33.4,35.95)")
     b.add_argument("--radius-km", type=float, default=0.0, help="the place's own radius around the point")
     b.add_argument("--count", action="store_true", help="only say how many surfaces that is")
+    b.add_argument("--jobs", type=int, default=None,
+                   help="processes building at once (default: terrain.max_parallel, at most one per CPU)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     import serve                                          # noqa: PLC0415 (the server's tiles and settings)
@@ -480,19 +580,37 @@ def main(argv=None) -> int:
     print(f"{len(todo)} surfaces")
     if a.count or not s.get("enabled", True):
         return 0
-    failed = 0
+    pending = []                                          # (its number in the list, node and width) not stored yet
     for i, (anchor, width) in enumerate(todo, 1):
         path = _store_path(h.base_store, anchor, s, width, h.dem or "")
-        if path.exists() and _load(path, anchor, s, width, h.base_revs) is not None:
-            continue
-        t0 = time.monotonic()
-        try:
-            surface_at(h.tiles, anchor, s, width, h.non_bare, h.dem or "", h.base_store, h.base_revs)
-        except (OSError, RuntimeError, ValueError) as e:
-            failed += 1
-            print(f"  {anchor}: failed: {e}")
-            continue
-        print(f"  {i}/{len(todo)} {anchor} width {width or s['width_km']:g} km: {time.monotonic() - t0:.1f} s")
+        if not (path.exists() and _load(path, anchor, s, width, h.base_revs) is not None):
+            pending.append((i, (anchor, width)))
+    failed = 0
+    jobs = a.jobs if a.jobs else min(int(cfg["terrain"].get("max_parallel", 1)), os.cpu_count() or 1)
+    jobs = max(1, min(jobs, len(pending)))
+    pool = None
+    try:
+        items = [item for _, item in pending]
+        if jobs > 1:
+            # a process pool rather than multiprocessing.Pool: one killed (out of memory) is an error, not a hang
+            methods = multiprocessing.get_all_start_methods()
+            pool = concurrent.futures.ProcessPoolExecutor(
+                jobs, mp_context=multiprocessing.get_context("forkserver" if "forkserver" in methods else "spawn"),
+                initializer=_build_init, initargs=(a.config,))
+            # in runs of neighbours (the list is in lattice order), which share their samples in one process
+            results = pool.map(_build_one, items, chunksize=max(1, min(8, len(items) // jobs)))
+        else:
+            _BUILD.update(h=h, samples=LatticeSamples(h.tiles))
+            results = map(_build_one, items)
+        for (i, _), (anchor, width, seconds, error) in zip(pending, results):
+            if error is not None:
+                failed += 1
+                print(f"  {anchor}: failed: {error}")
+                continue
+            print(f"  {i}/{len(todo)} {anchor} width {width or s['width_km']:g} km: {seconds:.1f} s")
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
     if failed:
         print(f"{failed} failed - run this again to retry them")
     return 1 if failed else 0

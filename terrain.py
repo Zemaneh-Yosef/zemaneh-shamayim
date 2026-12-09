@@ -133,6 +133,9 @@ class Tiles:
         self.cache: OrderedDict = OrderedDict()
         self.max = max_in_memory
         self.lock = threading.Lock()
+        self.loading: dict[str, threading.Lock] = {}      # tile name -> held while it is loaded (see tile)
+        self.unpack = True                                 # keep a gunzipped .npy beside each .hgt.gz (see _load)
+        self.disk_low = lambda: False                      # serve.py: common.DiskFloor.low (no .npy then)
         self.sea_tiles: set[str] = set()
         self.layered_dir = Path(layered_dir) if layered_dir else None
         self.builder = builder
@@ -161,13 +164,28 @@ class Tiles:
         return None
 
     def _load(self, name: str):
+        unpacked = self.folder / f"{name}.npy"
+        if unpacked.exists():
+            try:
+                return load_npy(unpacked)
+            except (OSError, ValueError) as e:             # cut short: unpacked again below
+                log.warning("unreadable %s (%s); unpacking it again", unpacked.name, e)
         for p in (self.folder / f"{name}.hgt", self.folder / f"{name}.hgt.gz"):
             if p.exists():
                 raw = gzip.open(p).read() if p.suffix == ".gz" else p.read_bytes()
                 a = np.frombuffer(raw, dtype=">i2")
                 n = int(round(math.sqrt(a.size)))
                 a = a.reshape(n, n).astype(np.int16)
-                return np.where(a == -32768, 0, a).astype(np.int16)
+                a = np.where(a == -32768, 0, a).astype(np.int16)
+                if self.unpack and p.suffix == ".gz" and not self.disk_low():
+                    # gunzipped once: later loads (in any worker) map the .npy, and the page cache is shared
+                    try:
+                        tmp = unpacked.with_name(f"{unpacked.stem}.{os.getpid()}.{threading.get_ident()}.tmp.npy")
+                        np.save(tmp, a)
+                        os.replace(tmp, unpacked)
+                    except OSError as e:
+                        log.warning("could not keep %s unpacked (%s)", name, e)
+                return a
         if (self.folder / f"{name}.sea").exists():
             return None
         if not self.url:
@@ -200,21 +218,37 @@ class Tiles:
         return self._load(name)
 
     def tile(self, lat_i: int, lon_i: int):
+        """The tile's heights (None: open sea). The shared lock only guards the cache: a tile being loaded, built or
+        downloaded (up to minutes) holds a lock of its own, so readers of tiles already in memory never wait."""
         name = tile_name(lat_i, lon_i)
         with self.lock:
             if name in self.cache:
                 self.cache.move_to_end(name)
                 return self.cache[name]
-            a = self._load_layered(lat_i, lon_i)
-            if a is not None:
-                self.layered_used += 1
-            else:
-                a = self._load(name)
-            if a is None:
-                self.sea_tiles.add(name)
-            self.cache[name] = a
-            if len(self.cache) > self.max:
-                self.cache.popitem(last=False)
+            loading = self.loading.setdefault(name, threading.Lock())
+        with loading:
+            with self.lock:
+                if name in self.cache:                     # another thread loaded it while this one waited
+                    self.cache.move_to_end(name)
+                    return self.cache[name]
+            try:
+                a = self._load_layered(lat_i, lon_i)
+                layered = a is not None
+                if not layered:
+                    a = self._load(name)
+            except BaseException:
+                with self.lock:
+                    self.loading.pop(name, None)
+                raise
+            with self.lock:                                # cached before its lock goes: no second load
+                if layered:
+                    self.layered_used += 1
+                if a is None:
+                    self.sea_tiles.add(name)
+                self.cache[name] = a
+                if len(self.cache) > self.max:
+                    self.cache.popitem(last=False)
+                self.loading.pop(name, None)
             return a
 
     def heights(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:

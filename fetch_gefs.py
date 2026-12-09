@@ -83,6 +83,11 @@ def fetch_cycle(cfg: dict, cycle: Cycle, source_dir: Path | None = None) -> bool
         log.info("GEFS %s already stored", cycle.id)
         return True
     work = root / (cycle.id + ".partial")
+    # runs given up on (up to ~0.7 GB each): the one being fetched resumes, others go after two days
+    for p in root.glob("*.partial"):
+        if p != work and p.stat().st_mtime < time.time() - 2 * 86400:
+            log.info("removing abandoned GEFS run %s", p.name)
+            shutil.rmtree(p, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
     delay = float(cfg.get("request_delay_s", 2.0))
     names = cycle_field_names(cfg)

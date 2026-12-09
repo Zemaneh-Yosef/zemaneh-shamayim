@@ -50,6 +50,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
+
 from areas import LEVEL_COARSE, LEVEL_LOCALITY, LEVEL_NEIGHBOURHOOD, SCHEMA, half_diagonal_km, insert_area
 from common import load_config
 
@@ -334,6 +336,29 @@ def unit_contains(u: Unit, lat, lon) -> bool:
 
 
 
+NUMPY_FROM = 48              # a run of points at least this long is measured with numpy (shorter ones are quicker plain)
+
+
+def _farthest(x, y, a: int, b: int, ax, ay, dx, dy, seg) -> tuple[float, int]:
+    """(distance, index) of the first of the points a+1 .. b-1 farthest from the line a-b (from a, where a and b
+    coincide): the loop in simplify_ring, over arrays."""
+    px, py = x[a + 1:b], y[a + 1:b]
+    if seg > 0:
+        d = np.abs(dy * (px - ax) - dx * (py - ay)) / seg
+        i = int(np.argmax(d))
+        return float(d[i]), a + 1 + i
+    # a closed ring's first segment: math.hypot and numpy's can differ in the last bit, so the plain one
+    # decides among the near-equal
+    d = np.hypot(px - ax, py - ay)
+    near = np.flatnonzero(d >= d.max() * (1 - 1e-12))
+    best, bi = -1.0, -1
+    for i in near:
+        v = math.hypot(px[i] - ax, py[i] - ay)
+        if v > best:
+            best, bi = v, int(i)
+    return best, a + 1 + bi
+
+
 def simplify_ring(r, tol_m: float):
     """Douglas-Peucker in local metres; keeps the ring closed. None if it collapses."""
     if len(r) <= 4 or tol_m <= 0:
@@ -342,6 +367,8 @@ def simplify_ring(r, tol_m: float):
     kx = 111190.0 * math.cos(math.radians(lat0))
     ky = 111190.0
     pts = [(x * kx, y * ky) for x, y in r]
+    if len(pts) >= NUMPY_FROM:
+        x, y = np.array(pts, dtype=np.float64).T
     keep = [False] * len(pts)
     keep[0] = keep[-1] = True
     stack = [(0, len(pts) - 1)]
@@ -351,12 +378,15 @@ def simplify_ring(r, tol_m: float):
         bx, by = pts[b]
         dx, dy = bx - ax, by - ay
         seg = math.hypot(dx, dy)
-        best, bi = -1.0, -1
-        for i in range(a + 1, b):
-            px, py = pts[i]
-            d = (abs(dy * (px - ax) - dx * (py - ay)) / seg) if seg > 0 else math.hypot(px - ax, py - ay)
-            if d > best:
-                best, bi = d, i
+        if b - a > NUMPY_FROM:
+            best, bi = _farthest(x, y, a, b, ax, ay, dx, dy, seg)
+        else:
+            best, bi = -1.0, -1
+            for i in range(a + 1, b):
+                px, py = pts[i]
+                d = (abs(dy * (px - ax) - dx * (py - ay)) / seg) if seg > 0 else math.hypot(px - ax, py - ay)
+                if d > best:
+                    best, bi = d, i
         if best > tol_m:
             keep[bi] = True
             stack += [(a, bi), (bi, b)]
@@ -382,23 +412,26 @@ def bar(done: int, total: int, width: int = 20) -> str:
     return f"[{'#' * n}{'.' * (width - n)}] {done}/{total}"
 
 
-def read_with_progress(r, label: str) -> bytes:
-    """The response body; big downloads log a progress bar every 10%."""
+def read_with_progress(r, label: str, out) -> int:
+    """The response body written to the file `out` a piece at a time (never all in memory: some are near a GB);
+    returns its size. Big downloads log a progress bar every 10%. A body shorter than announced is an error."""
     total = int(r.headers.get("Content-Length") or 0)
-    if total < 20_000_000:
-        return r.read()
-    chunks, got, shown = [], 0, -1
+    got, shown = 0, -1
     while True:
         c = r.read(1 << 20)
         if not c:
             break
-        chunks.append(c)
+        out.write(c)
         got += len(c)
+        if total < 20_000_000:
+            continue
         tenth = got * 10 // total
         if tenth != shown:
             shown = tenth
             log.info("   [%s%s] %.0f of %.0f MB", "#" * (2 * tenth), "." * (20 - 2 * tenth), got / 1e6, total / 1e6)
-    return b"".join(chunks)
+    if got < total:
+        raise OSError(f"cut short: {got} of {total} bytes")
+    return got
 
 
 class Fetcher:
@@ -408,7 +441,7 @@ class Fetcher:
         self.ua = f"zmanim-sky-server/0.1 build_areas ({contact or 'no contact'})"
 
     def path(self, url_or_path: str, post: str | None = None, name: str | None = None, check=None) -> Path:
-        """Local file for a URL (downloaded once, then cached) or a path. check(body) may raise to
+        """Local file for a URL (downloaded once, then cached) or a path. check(file) may raise to
         reject a bad answer: it is retried and never cached."""
         if not re.match(r"^https?://", url_or_path):
             p = Path(url_or_path).expanduser()
@@ -423,23 +456,23 @@ class Fetcher:
         data = post.encode() if post is not None else None
         req = urllib.request.Request(url_or_path, data=data, headers={"User-Agent": self.ua})
         t0 = time.time()
+        tmp = f.with_suffix(f.suffix + ".tmp")
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(req, timeout=900) as r:
-                    body = read_with_progress(r, url_or_path)
+                with urllib.request.urlopen(req, timeout=900) as r, open(tmp, "wb") as out:
+                    size = read_with_progress(r, url_or_path, out)
                 if check:
-                    check(body)
+                    check(tmp)
                 break
             except Exception as e:
+                tmp.unlink(missing_ok=True)
                 if attempt == 2:
                     raise
                 busy = getattr(e, "code", None) == 429          # too many requests: give it longer
                 wait = (60 if busy else 20) * (attempt + 1)
                 log.warning("download failed (%s); retry %d/2 in %d s", e, attempt + 1, wait)
                 time.sleep(wait)
-        log.info("  got %.1f MB in %.0f s", len(body) / 1e6, time.time() - t0)
-        tmp = f.with_suffix(f.suffix + ".tmp")
-        tmp.write_bytes(body)
+        log.info("  got %.1f MB in %.0f s", size / 1e6, time.time() - t0)
         tmp.replace(f)
         return f
 
@@ -497,9 +530,13 @@ def iter_geojson_features(path: Path, chunk: int = 1 << 23):
                 buf, i = buf[i:], 0
 
 
-def looks_whole_json(body: bytes) -> None:
+def looks_whole_json(path: Path) -> None:
     """A cheap check that a download is a whole JSON object (a big one is never parsed all at once)."""
-    if not body.lstrip()[:1] == b"{" or not body.rstrip()[-1:] == b"}":
+    with open(path, "rb") as f:
+        head = f.read(1 << 16)
+        f.seek(max(0, path.stat().st_size - (1 << 16)))
+        tail = f.read()
+    if not head.lstrip()[:1] == b"{" or not tail.rstrip()[-1:] == b"}":
         raise ValueError("not a whole JSON object")
 
 
@@ -684,7 +721,7 @@ class Sources:
                                 extra={"orderByFields": spec.get("order", "")})    # these layers fit one page
         else:
             feats = read_features(self.fetch.path(spec["url"], name=f"{spec['key']}.geojson",
-                                                  check=lambda b: json.loads(b)["features"]))
+                                                  check=lambda p: json.loads(p.read_bytes())["features"]))
         return city_units(feats, spec)
 
     # Canada: Statistics Canada 2021 census subdivisions (one download for the country). The file is big
@@ -763,7 +800,7 @@ class Sources:
                         "orderByFields": "OBJECTID", "resultOffset": offset, "resultRecordCount": CBS_PAGE})
                     path = self.fetch.path(f"{spec.get('url', CBS_STAT_URL)}?{q}",
                                            name=f"cbs-statistical-areas-2022-all-{offset}.geojson",
-                                           check=lambda b: json.loads(b)["features"])
+                                           check=lambda p: json.loads(p.read_bytes())["features"])
                     page = read_geojson(path)
                     feats += page
                     log.info("CBS statistical areas: %d so far", len(feats))
@@ -845,9 +882,9 @@ def to_lonlat(geom: dict | None, prj: str) -> dict | None:
     return None
 
 
-def arcgis_check(body: bytes):
+def arcgis_check(path: Path):
     """An ArcGIS query answers errors with HTTP 200 and {"error": ...}: reject it (retried, never cached)."""
-    d = json.loads(body)
+    d = json.loads(path.read_bytes())
     if "error" in d or "features" not in d:
         raise ValueError(f"ArcGIS error: {str(d.get('error', d))[:300]}")
 
@@ -1058,7 +1095,7 @@ def gb_meta(fetch: Fetcher) -> dict[str, dict[int, dict]]:
     in GB_LEVELS are then still built, without source details."""
     try:
         recs = json.loads(fetch.path(GB_META_URL, name="gb-meta.json",
-                                     check=lambda b: json.loads(b)[0]["boundaryISO"]).read_text(encoding="utf-8"))
+                                     check=lambda p: json.loads(p.read_bytes())[0]["boundaryISO"]).read_text(encoding="utf-8"))
     except Exception as e:                         # noqa: BLE001 - reported, the rest still builds
         log.error("geoBoundaries metadata: %s; only the countries in GB_LEVELS get geoBoundaries areas", e)
         return {}

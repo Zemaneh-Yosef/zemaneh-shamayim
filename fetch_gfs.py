@@ -14,12 +14,15 @@ is already stored. A cycle becomes current only after every forecast hour of eve
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import logging
 import shutil
+import ssl
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -62,14 +65,62 @@ def filter_url(cfg: dict, cycle: Cycle, hour: int, region: dict) -> str:
     return base + "?" + urllib.parse.urlencode(q)
 
 
+_CONNS = threading.local()                       # .by_host: (scheme, host, port) -> an open HTTP(S) connection
+
+
+def _get_keepalive(url: str, ua: str, timeout: float = 120) -> bytes:
+    """GET url over a connection kept open between calls (a run is ~1,250 requests to the same NOMADS host: one TLS
+    handshake instead of one each). A connection the server has closed meanwhile is opened again once; a redirect
+    or an error status goes through urllib, which raises HTTPError as before."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https"):
+        raise ValueError(f"unsupported URL {url}")
+    key = (u.scheme, u.hostname, u.port)
+    conns = getattr(_CONNS, "by_host", None)
+    if conns is None:
+        conns = _CONNS.by_host = {}
+    target = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    for fresh in (False, True):
+        conn = None if fresh else conns.get(key)
+        if conn is None:
+            if u.scheme == "https":
+                conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=timeout,
+                                                   context=ssl.create_default_context())
+            else:
+                conn = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+            conns[key] = conn
+        try:
+            conn.request("GET", target, headers={"User-Agent": ua, "Connection": "keep-alive"})
+            r = conn.getresponse()
+            data = r.read()
+        except (http.client.RemoteDisconnected, http.client.CannotSendRequest, http.client.BadStatusLine,
+                ConnectionResetError, BrokenPipeError):
+            conn.close()
+            conns.pop(key, None)
+            if fresh:
+                raise
+            continue                                 # closed while idle: once more on a new connection
+        except BaseException:
+            conn.close()
+            conns.pop(key, None)
+            raise
+        if r.will_close:
+            conn.close()
+            conns.pop(key, None)
+        if r.status == 200:
+            return data
+        break
+    # anything but 200 (a redirect, 404, 5xx): urllib's handling, which follows redirects and raises HTTPError
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": ua}), timeout=timeout) as r:
+        return r.read()
+
+
 def download(cfg: dict, url: str, dest: Path, attempts: int = 4) -> bool:
     """True if a GRIB file was saved; False if NOMADS says the file is not there (yet)."""
     ua = "zmanim-sky-server/0.1" + (f" ({cfg['contact']})" if cfg.get("contact") else "")
     for i in range(attempts):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                data = r.read()
+            data = _get_keepalive(url, ua)
             if data[:4] == b"GRIB":
                 dest.write_bytes(data)
                 return True
@@ -80,7 +131,7 @@ def download(cfg: dict, url: str, dest: Path, attempts: int = 4) -> bool:
             if e.code == 404:
                 return False
             log.warning("HTTP %s (attempt %d): %s", e.code, i + 1, url)
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, TimeoutError, ConnectionError) as e:
             log.warning("%s (attempt %d)", e, i + 1)
         time.sleep(min(60, 5 * 2 ** i))
     raise RuntimeError(f"giving up on {url}")

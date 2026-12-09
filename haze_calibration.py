@@ -313,21 +313,19 @@ def fit_variogram(sites: list[dict]) -> dict:
     return {"nugget": c0, "sill": c1, "rangeKm": a, "lags": [[round(h, 1), round(g, 5), n] for h, g, n in lags]}
 
 
-def _solve(m: list[list[float]], v: list[float]) -> list[float]:
-    """m x = v by Gaussian elimination with partial pivoting (m symmetric positive definite here)."""
-    n = len(v)
-    a = [row[:] + [v[i]] for i, row in enumerate(m)]
-    for c in range(n):
-        p = max(range(c, n), key=lambda r: abs(a[r][c]))
-        a[c], a[p] = a[p], a[c]
-        for r in range(c + 1, n):
-            f = a[r][c] / a[c][c]
-            for k in range(c, n + 1):
-                a[r][k] -= f * a[c][k]
-    x = [0.0] * n
-    for r in range(n - 1, -1, -1):
-        x[r] = (a[r][n] - sum(a[r][k] * x[k] for k in range(r + 1, n))) / a[r][r]
-    return x
+def _solve(m, v) -> list[float]:
+    """m x = v (m symmetric positive definite here), in LAPACK."""
+    import numpy as np
+    return np.linalg.solve(np.asarray(m, dtype=float), np.asarray(v, dtype=float)).tolist()
+
+
+def _distances_km(lat1, lon1, lat2, lon2):
+    """distance_km between every point of the first arrays and every point of the second (numpy)."""
+    import numpy as np
+    p1, p2 = np.radians(lat1)[:, None], np.radians(lat2)[None, :]
+    dl = np.radians(np.asarray(lon2)[None, :] - np.asarray(lon1)[:, None])
+    a = np.sin((p2 - p1) / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dl / 2) ** 2
+    return 2 * 6371.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
 
 def kriging_model(cal: dict) -> dict:
@@ -338,16 +336,19 @@ def kriging_model(cal: dict) -> dict:
     vg = fit_variogram(sites) if sites else {"nugget": 0.0, "sill": 0.0, "rangeKm": 1.0, "lags": []}
     errs = [_error_var(s) for s in sites]
     micro = max(vg["nugget"] - (sum(errs) / len(errs) if errs else 0.0), 0.0)
-    cov = lambda d: vg["sill"] * math.exp(-d / vg["rangeKm"])   # noqa: E731
+    import numpy as np
     mean = 0.0
+    lats = np.array([s["lat"] for s in sites], dtype=float)
+    lons = np.array([s["lon"] for s in sites], dtype=float)
+    # the stations' covariance matrix, nugget terms on the diagonal: made once, sliced per request
+    K = (vg["sill"] * np.exp(-_distances_km(lats, lons, lats, lons) / vg["rangeKm"])
+         + np.diag(micro + np.array(errs, dtype=float))) if sites else np.zeros((0, 0))
+    logs = np.array([math.log(s["ratio"]) for s in sites], dtype=float)
     if sites:
-        n = len(sites)
-        K = [[cov(distance_km(a["lat"], a["lon"], b["lat"], b["lon"])) + (micro + errs[i] if i == j else 0.0)
-              for j, b in enumerate(sites)] for i, a in enumerate(sites)]
-        z = [math.log(s["ratio"]) for s in sites]
-        ki1, kiz = _solve(K, [1.0] * n), _solve(K, z)
-        mean = sum(kiz) / sum(ki1)
-    cal["_model"] = {"sites": sites, "errs": errs, "micro": micro, "variogram": vg, "meanLog": mean}
+        ki = np.linalg.solve(K, np.column_stack([np.ones(len(sites)), logs]))
+        mean = float(ki[:, 1].sum() / ki[:, 0].sum())
+    cal["_model"] = {"sites": sites, "errs": errs, "micro": micro, "variogram": vg, "meanLog": mean,
+                     "K": K, "lats": lats, "lons": lons, "logs": logs}
     return cal["_model"]
 
 
@@ -357,18 +358,19 @@ def calibration_at(cal: dict, lat: float, lon: float) -> dict:
     m = kriging_model(cal)
     vg, sites = m["variogram"], m["sites"]
     reach = 3 * vg["rangeKm"] if vg["sill"] > 0 else 0.0
-    near = [(i, distance_km(lat, lon, s["lat"], s["lon"])) for i, s in enumerate(sites)]
-    near = [(i, d) for i, d in near if d <= reach]
-    cov = lambda d: vg["sill"] * math.exp(-d / vg["rangeKm"])   # noqa: E731
+    import numpy as np
     z, var0 = m["meanLog"], vg["sill"] + m["micro"]
-    weights = []
-    if near:
-        K = [[cov(distance_km(sites[i]["lat"], sites[i]["lon"], sites[j]["lat"], sites[j]["lon"]))
-              + (m["micro"] + m["errs"][i] if i == j else 0.0) for j, _ in near] for i, _ in near]
-        k = [cov(d) for _, d in near]
-        weights = _solve(K, k)
-        z += sum(w * (math.log(sites[i]["ratio"]) - m["meanLog"]) for w, (i, _) in zip(weights, near))
-        var0 -= sum(w * c for w, c in zip(weights, k))
+    weights, near = [], []
+    if sites:
+        d = _distances_km(np.array([lat]), np.array([lon]), m["lats"], m["lons"])[0]
+        idx = np.flatnonzero(d <= reach)
+        near = [(int(i), float(d[i])) for i in idx]
+        if near:
+            k = vg["sill"] * np.exp(-d[idx] / vg["rangeKm"])
+            w = np.linalg.solve(m["K"][np.ix_(idx, idx)], k)
+            z += float(w @ (m["logs"][idx] - m["meanLog"]))
+            var0 -= float(w @ k)
+            weights = w.tolist()
     return {
         "factor": round(math.exp(z), 3),
         "sdLog": round(math.sqrt(max(var0, 0.0)), 3),

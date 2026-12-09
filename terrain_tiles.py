@@ -53,6 +53,13 @@ class NoData(LookupError):
     """The server has no terrain there at all (outside 60S..60N)."""
 
 
+def check(z: int, x: int, y: int) -> None:
+    """ValueError unless z/x/y is a tile served here. Call it before anything else looks at z: the URL gives any
+    number of digits, and 2 ** z of a huge z takes the whole server's memory."""
+    if not (MIN_ZOOM <= z <= MAX_ZOOM and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        raise ValueError(f"terrain tiles are served for zoom {MIN_ZOOM}..{MAX_ZOOM}")
+
+
 def pixel_coords(z: int, x: int, y: int, size: int = SIZE):
     """(lat, lon) arrays (size x size) of the pixel centres of tile z/x/y, rows north to south."""
     n = 2 ** z
@@ -166,8 +173,7 @@ class TerrainTiles:
     def get_ex(self, z: int, x: int, y: int) -> tuple[bytes, bool]:
         """The PNG, and whether it is final (False: made while some of its fine data was missing; not kept).
         ValueError: not a tile served here; NoData: no terrain there; NotYet: not all its data is here yet."""
-        if not (MIN_ZOOM <= z <= MAX_ZOOM and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
-            raise ValueError(f"terrain tiles are served for zoom {MIN_ZOOM}..{MAX_ZOOM}")
+        check(z, x, y)
         rev = self.revisions(z, x, y)
         p = self.path(z, x, y, rev)
         if p.exists():

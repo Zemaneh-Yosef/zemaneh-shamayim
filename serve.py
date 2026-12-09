@@ -100,9 +100,25 @@ from server_terrain import ServerTerrain
 import terrain_tiles
 import cesium_terrain
 from climatology import ClimGrid, build_profile, clim_dir
-from common import Cycle, destination, gfs_dir, load_config, load_npy, solar_date, sun_event, write_json_atomic
+from common import Cycle, DiskFloor, destination, gfs_dir, load_config, load_npy, solar_date, sun_event, write_json_atomic
 
 log = logging.getLogger("serve")
+
+# gzip level for answers made per request: 6 is within a few percent of 9's size at a fraction of its time
+GZIP_LEVEL = 6
+
+
+def public_error(msg: str, cfg: dict) -> str:
+    """An error message as a visitor sees it: the server's own folders (data_dir, the code's, the light-pollution
+    and terrain folders) replaced by placeholders, so answers do not map out the filesystem."""
+    roots = []
+    for key, label in ((cfg.get("data_dir"), "<data>"), (str(Path(__file__).resolve().parent), "<server>"),
+                       ((cfg.get("light_pollution") or {}).get("dir"), "<light-pollution>")):
+        if key:
+            roots.append((str(key).rstrip("/\\"), label))
+    for root, label in sorted(roots, key=lambda r: -len(r[0])):
+        msg = msg.replace(root, label)
+    return re.sub(r"(?<![\w:/>])/(?:[\w.@+-]+/)+[\w.@+-]*", "<path>", msg)
 
 
 class Store:
@@ -422,6 +438,35 @@ def path_profiles(store: Store, lat: float, lon: float, start, days: int, ground
             "sources": {k: v for k, v in about.items() if k in used}, "events": events}
 
 
+class TTLCache:
+    """At most `size` answers, each kept `ttl_s` seconds (least recently used dropped first). Thread-safe."""
+
+    def __init__(self, size: int = 256, ttl_s: float = 600.0):
+        self.size, self.ttl_s = max(0, int(size)), float(ttl_s)
+        self.items: OrderedDict = OrderedDict()
+        self.lock = threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            hit = self.items.get(key)
+            if hit is None:
+                return None
+            if time.monotonic() - hit[0] > self.ttl_s:
+                del self.items[key]
+                return None
+            self.items.move_to_end(key)
+            return hit[1]
+
+    def put(self, key, value) -> None:
+        if not self.size:
+            return
+        with self.lock:
+            self.items[key] = (time.monotonic(), value)
+            self.items.move_to_end(key)
+            while len(self.items) > self.size:
+                self.items.popitem(last=False)
+
+
 class HorizonPending(Exception):
     """A horizon still being computed (in the background) when the request's wait ran out: about eta_s more
     seconds for `work` (what is left to fetch and build, and the spots to search)."""
@@ -440,6 +485,14 @@ class TilePending(HorizonPending):
 
     def __init__(self, eta_s: float, work: dict):
         super().__init__(eta_s, work, "the terrain tile is still being made (its terrain is being fetched and built)")
+
+
+class ServerBusy(HorizonPending):
+    """A place's first horizon or map tile asked for while terrain.max_jobs others are queued or running: not
+    queued. Answered as a pending one is (503 "computing", retryAfterS), so clients ask again as they already do."""
+
+    def __init__(self, what: str):
+        super().__init__(30, {}, f"the server is busy computing other places; {what} has not been started")
 
 
 class LightPollutionPending(HorizonPending):
@@ -521,7 +574,12 @@ class Horizons:
     waits for its result. terrain.worker_processes = false computes in that thread instead (for tests that
     replace terrain.horizon_set). `worker`: the copy of this class inside a worker process (the terrain and
     the stored answers' names only).
+
+    The pool also builds the fine chunks that /v1/terrain-version and the low-zoom map tiles read: their requests
+    (or jobs) wait for it, and the building holds neither the GIL nor a request thread's turn at it.
     """
+
+    pool: "BuildPool | None" = None                        # none in a worker process, or with worker_processes false
 
     def __init__(self, cfg: dict, worker: bool = False):
         t = cfg["terrain"]
@@ -557,6 +615,15 @@ class Horizons:
         # a map tile that has to fetch or build terrain: how long its request waits before answering 503 "computing"
         # (shorter than a horizon's: the app reads tiles with a 20 s timeout, and stands AWS in meanwhile)
         self.tile_answer_within_s = float(t.get("tile_answer_within_s", 8.0))
+        # Limits on what requests alone can make the server do (see _admit and _wait)
+        threads = int(cfg.get("api", {}).get("max_threads", 64))
+        waiting = t.get("max_waiting")
+        self.waiters = threading.BoundedSemaphore(max(1, int(waiting) if waiting is not None else threads // 2))
+        self.max_jobs = max(1, int(t.get("max_jobs", 100)))
+        self.disk = DiskFloor(data, t.get("min_free_gb", 2.0))
+        self.cesium.disk_low = self.cesium.aws.disk_low = self.disk.low
+        for tl in (self.tiles, local, own):          # no unpacked .npy copies past the floor either
+            tl.disk_low = self.disk.low
         self.timing = HorizonTiming(data / "horizon-timing.json", layered_dir if self.dem else None)
         self.jobs: dict[str, dict] = {}          # key -> the computation under way (or just failed)
         self.jobs_lock = threading.Lock()
@@ -565,7 +632,15 @@ class Horizons:
 
     def params(self, q: dict, max_bbox_km: float | None = None) -> dict:
         t = self.cfg
-        get = lambda k, d: float(q[k][0]) if k in q and q[k][0] != "" else d
+
+        def get(k, d):
+            if k not in q or q[k][0] == "":
+                return d
+            v = float(q[k][0])
+            if not math.isfinite(v):                # nan passes min() / max() and would be stored in the answer
+                raise ValueError(f"{k} must be a finite number")
+            return v
+
         bbox = None
         if "bbox" in q:
             bbox = [round(float(v), 5) for v in q["bbox"][0].split(",")]
@@ -629,7 +704,7 @@ class Horizons:
         if not (raw.endswith(b"}") and tail.startswith("{")):
             raise ValueError("a stored horizon is not a JSON object")
         sep = b"" if raw == b"{}" or tail == "{}" else b","
-        out = gzip.compress(raw[:-1] + sep + tail[1:].encode(), mtime=0)
+        out = gzip.compress(raw[:-1] + sep + tail[1:].encode(), GZIP_LEVEL, mtime=0)
         with self.extra_lock:
             self.extra_cache[key] = out
             while len(self.extra_cache) > 256:          # ~256 areas' answers, a few tens of MB at most
@@ -646,7 +721,10 @@ class Horizons:
         s, w, n, e = p["bbox"] or (p["lat"], p["lon"], p["lat"], p["lon"])
         dlat = km / 111.19
         dlon = km / (111.19 * max(0.05, math.cos(math.radians((s + n) / 2))))
-        return self.tiles.fine.version(s - dlat, w - dlon, n + dlat, e + dlon)
+        box = (s - dlat, w - dlon, n + dlat, e + dlon)
+        if getattr(self, "pool", None) is not None and self.tiles.fine.missing(*box):
+            return self.pool.fine_version(box)             # chunks to build: in a worker process
+        return self.tiles.fine.version(*box)
 
     def layers_version(self, p: dict) -> str | None:
         """The bare-earth layers' part in a horizon with these params: their signature, plus the revisions of
@@ -708,13 +786,37 @@ class Horizons:
             terrain.candidate_grid(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"], grid_m=p["grid_m"] or 100.0)))
         return {"tileKind": "tile" if builds else "skadi", "tiles": tiles, "fineChunks": fine, "spots": spots}
 
+    def _admit(self, what: str, now: float) -> None:
+        """Called with jobs_lock held, before a new background job is started: drops old finished jobs (failures
+        and partial answers nobody asked for again), then refuses the new one (ServerBusy; RuntimeError on a
+        nearly full disk) rather than let requests alone queue unbounded work or fill the disk."""
+        for k in [k for k, j in self.jobs.items() if j["done"].is_set() and now - j["finished"] > 300]:
+            del self.jobs[k]
+        if self.disk.low():
+            raise RuntimeError("the server's disk is nearly full: no new terrain is fetched or built for now "
+                               "(terrain.min_free_gb)")
+        if sum(1 for j in self.jobs.values() if not j["done"].is_set()) >= self.max_jobs:
+            raise ServerBusy(what)
+
+    def _wait(self, job: dict, seconds: float) -> bool:
+        """Waits up to `seconds` for `job`; False if it is not done. At most terrain.max_waiting requests wait at
+        once: past that a request is told "computing" at once, so the waiting ones never hold every thread."""
+        if job["done"].is_set():
+            return True
+        if not self.waiters.acquire(blocking=False):
+            return False
+        try:
+            return job["done"].wait(seconds)
+        finally:
+            self.waiters.release()
+
     def tile_work(self, z: int, x: int, y: int) -> dict:
         """What map tile z/x/y still needs before it can be made (file names only: nothing is fetched): the 1" tiles
         under it to download or build, and its fine chunks to build. Below terrain_tiles.DOWNLOAD_ZOOM a tile is made
-        only from data already here, so it needs nothing (it is made at once, or is NotYet)."""
+        only from the 1" data already here, so it needs at most fine chunks (_low_zoom_fine)."""
         builds = bool(self.dem and self.tiles.layered_dir is not None and self.tiles.builder is not None)
         if z < terrain_tiles.DOWNLOAD_ZOOM:
-            return {"tileKind": "tile" if builds else "skadi", "tiles": 0, "fineChunks": 0}
+            return {"tileKind": "tile" if builds else "skadi", "tiles": 0, "fineChunks": self._low_zoom_fine(z, x, y)}
         s, w, n, e = terrain_tiles.bounds(z, x, y)
         tiles = 0
         for i in range(math.floor(s), math.ceil(n)):
@@ -727,6 +829,29 @@ class Horizons:
                 tiles += 1
         fine = self.tiles.fine.missing(s, w, n, e) if self.fine and getattr(self.tiles, "fine", None) is not None else 0
         return {"tileKind": "tile" if builds else "skadi", "tiles": tiles, "fineChunks": fine}
+
+    def _low_zoom_fine(self, z: int, x: int, y: int) -> int:
+        """How many fine chunks making this low-zoom map tile would build, for them to be built by a worker. 0 when
+        it needs none, and when it is answered at once without them: stored, not a tile served here, or its 1" data
+        is not all here (NotYet)."""
+        mt = self.map_tiles
+        if self.pool is None or not self.fine or not (terrain_tiles.MIN_ZOOM <= z < terrain_tiles.DOWNLOAD_ZOOM
+                                                       and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+            return 0
+        s, w, n, e = terrain_tiles.bounds(z, x, y)
+        if s < -60.0 or n > 60.0:
+            return 0
+        rev = mt.revisions(z, x, y)
+        if mt.path(z, x, y, rev).exists() or (not rev and (mt.old_dir / str(z) / str(x) / f"{y}.png").exists()):
+            return 0
+        layered = mt.local.layered_dir
+        for i in range(math.floor(s), math.ceil(n)):
+            for j in range(math.floor(w), math.ceil(e)):
+                name = terrain.tile_name(i, j)
+                if not (layered is not None and (layered / f"{name}.npy").exists()) and not any(
+                        (self.tiles_folder / f"{name}{x_}").exists() for x_ in (".hgt", ".hgt.gz", ".sea")):
+                    return 0
+        return self.tiles.fine.missing(s, w, n, e)
 
     def tile_eta(self, z: int, x: int, y: int, job: dict | None) -> tuple[float, dict]:
         """Seconds map tile z/x/y should still take, and the work behind the estimate: what is left at the learned
@@ -744,6 +869,7 @@ class Horizons:
         """/v1/terrain-tiles' answer (terrain_tiles.TerrainTiles.get_ex). A tile whose terrain must still be fetched or
         built is made in the background, as a first horizon is: the request waits tile_answer_within_s for it, and past
         that raises TilePending (503 "computing", etaS, retryAfterS); asking again joins the same job."""
+        terrain_tiles.check(z, x, y)               # before any arithmetic on z (tile_work: 2 ** z)
         mt = self.map_tiles
         w = self.tile_work(z, x, y)
         if not (w["tiles"] or w["fineChunks"]):
@@ -755,12 +881,13 @@ class Horizons:
             if job is not None and job["done"].is_set() and now - job["finished"] > 300:
                 job = None                         # an old failure: try again
             if job is None:
+                self._admit("this terrain tile", now)
                 v = self.timing.v
                 job = {"done": threading.Event(), "body": None, "partial": False, "error": None, "finished": 0.0,
                        "started": now, "est0": w["tiles"] * v[w["tileKind"]] + w["fineChunks"] * v["fine"]}
                 self.jobs[jkey] = job
                 threading.Thread(target=self._run_tile, args=(jkey, job, z, x, y), name=jkey, daemon=True).start()
-        if not job["done"].wait(self.tile_answer_within_s):
+        if not self._wait(job, self.tile_answer_within_s):
             raise TilePending(*self.tile_eta(z, x, y, job))
         if job["error"] is not None:
             with self.jobs_lock:
@@ -774,6 +901,8 @@ class Horizons:
         get_ex, so the job is dropped then (later requests read the file)."""
         final = False
         try:
+            if self._low_zoom_fine(z, x, y):       # built by a worker; the tile is then made from them here
+                self.pool.fine_version(terrain_tiles.bounds(z, x, y))
             job["body"], final = self.map_tiles.get_ex(z, x, y)
             job["partial"] = not final
         except Exception as e:                     # handed to the request that waits for it
@@ -833,11 +962,12 @@ class Horizons:
             if job is not None and job["done"].is_set() and now - job["finished"] > 300:
                 job = None                         # an old failure or partial answer: try again
             if job is None:
+                self._admit("this place's horizon", now)
                 job = {"done": threading.Event(), "body": None, "partial": False, "error": None, "finished": 0.0,
                        "started": now, "terrain_s": 0.0, "search_from": None, "search_terrain_s": 0.0}
                 self.jobs[jkey] = job
                 threading.Thread(target=self._run, args=(jkey, job, p), name=f"horizon-{jkey}", daemon=True).start()
-        if not job["done"].wait(self.answer_within_s):
+        if not self._wait(job, self.answer_within_s):
             raise HorizonPending(*self.eta(p, job))
         if job["error"] is not None:
             with self.jobs_lock:
@@ -925,7 +1055,7 @@ class Horizons:
             if terrain.ALGO_VERSION != 1:
                 res.setdefault("terrain", {})["algo"] = terrain.ALGO_VERSION
             res.setdefault("terrain", {})["base"] = terrain_base.signature(self.base)
-            body = gzip.compress(json.dumps(res, separators=(",", ":")).encode())
+            body = gzip.compress(json.dumps(res, separators=(",", ":")).encode(), GZIP_LEVEL)
             if partial:
                 return body                  # a chunk failed to build: not kept, so the next request retries
             tmp = f.with_name(f"{f.stem}.{os.getpid()}.tmp")   # one per process: workers may race
@@ -953,6 +1083,7 @@ class BuildPool:
         self.executor: concurrent.futures.ProcessPoolExecutor | None = None
         self.events = None
         self.tasks = 0
+        self.fine_running: dict[tuple, concurrent.futures.Future] = {}   # box -> fine_version under way
 
     def next_task(self) -> int:
         with self.lock:
@@ -980,9 +1111,30 @@ class BuildPool:
 
     def run(self, task: int, p: dict) -> tuple[bytes, bool, float | None]:
         """Horizons._produce(p) in a worker: (body, partial, compute_s), once it is done."""
+        return self._call(_worker_build, task, p)
+
+    def fine_version(self, box: tuple[float, float, float, float]) -> str | None:
+        """FineTiles.version(*box) in a worker (building the chunks missing there), once it is done; asked again
+        for the same box meanwhile, the same call is waited for."""
+        with self.lock:
+            fut = self.fine_running.get(box)
+            mine = fut is None
+            if mine:
+                fut = self.fine_running[box] = concurrent.futures.Future()
+        if mine:
+            try:
+                fut.set_result(self._call(_worker_fine, box))
+            except BaseException as e:
+                fut.set_exception(e)
+            finally:
+                with self.lock:
+                    del self.fine_running[box]
+        return fut.result()
+
+    def _call(self, fn, *args):
         ex = self._start()
         try:
-            return ex.submit(_worker_build, task, p).result()
+            return ex.submit(fn, *args).result()
         except concurrent.futures.process.BrokenProcessPool as e:
             with self.lock:
                 if self.executor is ex:            # the first to notice starts a new pool
@@ -1029,6 +1181,11 @@ def _worker_build(task: int, p: dict) -> tuple[bytes, bool, float | None]:
         return _WORKER["horizons"]._produce(p, job)
     finally:
         _WORKER.update(job=None, task=None)
+
+
+def _worker_fine(box: tuple[float, float, float, float]) -> str | None:
+    _WORKER.update(job=None, task=None)
+    return _WORKER["horizons"].tiles.fine.version(*box)
 
 
 def areas_path(cfg: dict) -> Path:
@@ -1169,6 +1326,9 @@ class Handler(BaseHTTPRequestHandler):
     lightpol: light_pollution.LightPollution = None
     areas: areas.AreaIndex = None
     server_version = "zmanim-sky-server/0.1"
+    profiles_cache: TTLCache = TTLCache()    # recent /v1/path-profiles answers (sized in main())
+    profiles_slots: threading.BoundedSemaphore = threading.BoundedSemaphore(8)
+    timeout = 60                      # a client that stops sending mid-request frees its thread after this
 
     def log_message(self, fmt, *args):
         log.info("%s %s", self.address_string(), fmt % args)
@@ -1214,10 +1374,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_json(self, status: int, obj, cache_s: int = 0, tags: tuple[str, ...] = ()) -> None:
+        if status >= 400 and isinstance(obj, dict) and isinstance(obj.get("error"), str):
+            obj = {**obj, "error": public_error(obj["error"], self.store.cfg)}
         raw = json.dumps(obj, separators=(",", ":")).encode()
         gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
         # mtime 0: the same answer is the same bytes
-        self.send_body(status, "application/json", gzip.compress(raw, mtime=0) if gz else raw, cache_s, tags,
+        self.send_body(status, "application/json", gzip.compress(raw, GZIP_LEVEL, mtime=0) if gz else raw, cache_s, tags,
                        "gzip" if gz else None, etag_of=raw)
 
     def send_gzip_json(self, gz_body: bytes, cache_s: int, tags: tuple[str, ...] = ()) -> None:
@@ -1365,7 +1527,6 @@ class Handler(BaseHTTPRequestHandler):
                                             "areas": {"count": len(self.area_index()),
                                                       "built": self.area_index().meta.get("built")},
                                             "lightPollution": self.lightpol and {
-                                                "dir": str(self.lightpol.dir),
                                                 "tiles": len(list(self.lightpol.dir.glob("*.tif"))),
                                                 "downloads": bool(self.lightpol.url)}})
             if url.path != "/v1/path-profiles":
@@ -1389,13 +1550,26 @@ class Handler(BaseHTTPRequestHandler):
             if want_ens and Handler.ensemble is not None:
                 Handler.ensemble.refresh()
             typical = q.get("typical", [""])[0] in ("1", "true")
-            body = path_profiles(self.store, round(lat, 4), round(lon, 4), start, days, ground,
-                                 ensemble=want_ens, ens=Handler.ensemble, typical=typical)
+            ens_id = Handler.ensemble.cycle_id if (want_ens and Handler.ensemble is not None) else None
+            key = (round(lat, 4), round(lon, 4), start, days, want_ens, typical, ground is not None,
+                   self.store.cycle_id, ens_id, tuple(sorted((k, id(v)) for k, v in self.store.clim.items())))
+            body = Handler.profiles_cache.get(key)
+            if body is None:
+                # pure-Python sampling on this thread (~2 s for a long ensemble request): a few at once, the rest
+                # are told to ask again rather than taking every request thread
+                if not Handler.profiles_slots.acquire(blocking=False):
+                    raise HorizonPending(5.0, {}, "the server is busy computing other path profiles")
+                try:
+                    body = path_profiles(self.store, round(lat, 4), round(lon, 4), start, days, ground,
+                                         ensemble=want_ens, ens=Handler.ensemble, typical=typical)
+                finally:
+                    Handler.profiles_slots.release()
+                Handler.profiles_cache.put(key, body)
             only_clim = body["events"] and all(e["source"] != "forecast" for e in body["events"])
             return self.send_json(200, body, cache_s=86400 if only_clim else 1800, tags=("weather",))
         except HorizonPending as e:
             self.send_response(503)
-            body = json.dumps({"error": str(e), "computing": True, "etaS": e.eta_s, "retryAfterS": e.retry_s,
+            body = json.dumps({"error": public_error(str(e), self.store.cfg), "computing": True, "etaS": e.eta_s, "retryAfterS": e.retry_s,
                                "work": e.work}).encode()
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", self.store.cfg["api"]["allow_origin"])
@@ -1459,6 +1633,9 @@ def main(argv=None):
     Handler.lightpol = light_pollution.LightPollution(cfg)
     Handler.lightpol.background = True             # a missing atlas tile: 503 "computing" rather than a long wait
     Handler.areas = areas.AreaIndex(areas_path(cfg))
+    api = cfg["api"]
+    Handler.profiles_cache = TTLCache(api.get("profiles_cache_size", 256), api.get("profiles_cache_s", 600))
+    Handler.profiles_slots = threading.BoundedSemaphore(max(1, int(api.get("max_profile_jobs", 8))))
     log.info("%d official areas from %s", len(Handler.areas), Handler.areas.path)
     srv = APIServer((cfg["api"]["host"], int(cfg["api"]["port"])), Handler, cfg["api"].get("max_threads", 64))
     log.info("listening on %s:%s", cfg["api"]["host"], cfg["api"]["port"])

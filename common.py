@@ -5,6 +5,8 @@ import contextlib
 import json
 import math
 import os
+import shutil
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -90,6 +92,13 @@ DEFAULT_CONFIG = {
         "worker_processes": True, # False: compute in the API process's threads (tests); they then share its GIL
         "answer_within_s": 45.0,  # a horizon not ready by then (a place's first: tiles to build) is answered
                                   # 503 {"computing": true, "retryAfterS"} and carries on in the background
+        "max_waiting": None,      # requests that may wait (answer_within_s) for a computation at once; more are
+                                  # answered 503 "computing" at once, so cached answers always find a free
+                                  # thread. None: half of api.max_threads
+        "max_jobs": 100,          # first horizons and map tiles queued or running at once; past that a new place
+                                  # is answered 503 "computing" (ask again) instead of joining an hours-long queue
+        "min_free_gb": 2.0,       # with less free disk than this, no terrain is fetched or built on request
+                                  # (stored answers are still served). None: no floor
         # Bare-earth elevation merged from several sources (dem_layers.py). Off while "sources" is empty:
         # then only the tiles above are used. Each source: {"name", "paths": [GDAL-readable paths, globs
         # or /vsicurl/ URLs], "enabled": true}; earlier sources win wherever they have data.
@@ -116,7 +125,8 @@ DEFAULT_CONFIG = {
         "dir": "",                # default: <data_dir>/light-pollution
         "file": "lp_{row}_{col}_lerc.tif",   # tile file name in dir (your own copies, or converted downloads)
         # where a tile missing from dir is downloaded from ({row}, {col}; {file} = the name above); "" = never
-        "url": "https://raw.githubusercontent.com/astertaylor/halakhic_calc/main/data/lp_{row}_{col}.tif",
+        # pinned to a commit: tiles from it are checked against atlas_manifest.py before they are opened
+        "url": "https://raw.githubusercontent.com/astertaylor/halakhic_calc/c0974e59ccc552cc5334476415f1160125035ad0/data/lp_{row}_{col}.tif",
         # GeoTIFF creation options a download is re-compressed with before it is saved as `file` (checked,
         # then the original deleted). Lossy LERC: ~13% of the original size; max_z_error is in mcd/m^2.
         # {} = keep downloads as they come, under the URL's own file name.
@@ -201,6 +211,9 @@ DEFAULT_CONFIG = {
         # moves it under 0.01 deg a century). Zemaneh Yosef does not support such places.
         "max_abs_lat": 65.7,
         "max_days": 400,          # longest date range one request may ask for
+        "max_profile_jobs": 8,    # /v1/path-profiles computed at once; more are answered 503 (ask again in 5 s)
+        "profiles_cache_size": 256,   # recent /v1/path-profiles answers kept in memory, each for profiles_cache_s
+        "profiles_cache_s": 600,      # (a new forecast cycle starts a new set)
         "max_threads": 64,        # requests handled at once; more wait for a free thread
         "allow_origin": "*",
     },
@@ -266,6 +279,29 @@ def write_json_atomic(path: Path, obj) -> None:
 # that: a reader keeps the old file until it lets go. Windows refuses to rename over, or delete, a file that is
 # open or memory-mapped, so there (development and tests only) readers take a copy in memory instead of a map.
 KEEP_MAPS = os.name != "nt"
+
+
+class DiskFloor:
+    """Whether the disk holding `path` has less than `min_free_gb` free (None or 0: never). Terrain fetched or
+    built because a request asked for it stops there, so that requests alone cannot fill the disk the forecast
+    fetch and the stored answers need. The answer is kept for `ttl_s` (one statvfs per few seconds, not per request)."""
+
+    def __init__(self, path, min_free_gb: float | None, ttl_s: float = 5.0):
+        self.path, self.ttl_s = str(path), ttl_s
+        self.min_free = float(min_free_gb or 0) * 1e9
+        self._at, self._low = -1e9, False
+
+    def low(self) -> bool:
+        if self.min_free <= 0:
+            return False
+        now = time.monotonic()
+        if now - self._at > self.ttl_s:
+            try:
+                self._low = shutil.disk_usage(self.path).free < self.min_free
+            except OSError:
+                self._low = False
+            self._at = now
+        return self._low
 
 
 def load_npy(path):

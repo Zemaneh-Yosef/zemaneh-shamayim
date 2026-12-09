@@ -178,12 +178,18 @@ From a clone of this repository:
 sudo useradd --system --home /opt/zmanim-sky-server zmanim-sky
 sudo mkdir -p /opt/zmanim-sky-server /var/lib/zmanim-sky
 sudo rsync -a --exclude .git ./ /opt/zmanim-sky-server/
-sudo chown -R zmanim-sky: /opt/zmanim-sky-server /var/lib/zmanim-sky
+sudo chown -R zmanim-sky: /var/lib/zmanim-sky     # only the data is the service's: it cannot rewrite its own code
 cd /opt/zmanim-sky-server
-sudo -u zmanim-sky python3 -m venv venv
-sudo -u zmanim-sky venv/bin/pip install -r requirements.txt
-sudo -u zmanim-sky cp config.example.json config.json   # edit: contact e-mail, regions
+sudo python3 -m venv venv
+sudo venv/bin/pip install -r requirements.txt
+sudo venv/bin/pip freeze | sudo tee requirements.lock > /dev/null   # the exact versions that work here
+sudo install -o zmanim-sky -g zmanim-sky -m 600 config.example.json config.json   # edit: contact e-mail, regions
 ```
+
+`config.json` can hold API tokens (Cloudflare, Earthdata), so it is readable by the service user only;
+`suggest_region.py --save` keeps it that way. The systemd units in `deploy/` sandbox the services: the
+code is read-only to them and only `/var/lib/zmanim-sky` is writable. If your `data_dir` is elsewhere,
+change `ReadWritePaths=` in each unit to match.
 
 ### Regions
 
@@ -311,7 +317,7 @@ Horizons work from the default elevation tiles with no setup. For bare earth (no
 finer data near the observer, see [Elevation data](docs/how-it-works.md#elevation-data) for what each source is; the setup:
 
 ```sh
-sudo -u zmanim-sky venv/bin/pip install rasterio      # GDAL included; needed to BUILD merged tiles and for /v1/light-pollution
+sudo venv/bin/pip install rasterio      # GDAL included; needed to BUILD merged tiles and for /v1/light-pollution
 ```
 
 **FABDEM** (bare earth worldwide, 1″) needs no download: the example config reads each 1×1° tile straight
@@ -499,7 +505,8 @@ recomputes. A surface reads about 30 1° tiles and takes 5-10 s to build. It is 
 rebuilt. `deploy/prebuild.sh` builds them ahead of time ([Building ahead](#building-ahead)): all of Israel
 (`deploy/prebuild-regions.txt`; ~260 surfaces, ~30-40 min, ~20 MB) and, through the horizons it asks for, every
 place visitors use; or one place with `venv/bin/python terrain_base.py build --around LAT LON --radius-km R`
-(`--bbox S,W,N,E` for a region, `--count` to only count). A surface reads the 1″ tiles alone, not the fine
+(`--bbox S,W,N,E` for a region, `--count` to only count). A run samples the cells neighbouring surfaces share
+once and builds `--jobs` of them at a time (default `terrain.max_parallel`). A surface reads the 1″ tiles alone, not the fine
 terrain, out to ~245 km (150 km of view plus the 80 km it removes), so building one far from the places
 already served downloads tiles past their horizons' 150 km. Where the tiles can't be read, the horizon is still
 served, with `base.status` `none`.
@@ -548,10 +555,11 @@ keys fall back to their defaults.
 cd ~/zemaneh-shamayim                  # your clone of this repository
 git pull
 sudo systemctl stop zmanim-sky-fetch.timer zmanim-sky-api.service
-sudo rsync -a --exclude config.json --exclude venv --exclude .git ./ /opt/zmanim-sky-server/
-sudo chown -R zmanim-sky: /opt/zmanim-sky-server
+sudo rsync -a --exclude config.json --exclude venv --exclude requirements.lock --exclude .git ./ /opt/zmanim-sky-server/
+sudo chown -R root: /opt/zmanim-sky-server && sudo chown zmanim-sky: /opt/zmanim-sky-server/config.json
+sudo chmod 600 /opt/zmanim-sky-server/config.json
 cd /opt/zmanim-sky-server
-sudo -u zmanim-sky venv/bin/pip install -r requirements.txt
+sudo venv/bin/pip install -r requirements.txt -c requirements.lock   # no surprise upgrades; drop -c to take new ones
 diff <(sudo -u zmanim-sky python3 -c 'import json;print(*sorted(json.load(open("config.example.json"))),sep="\n")') \
      <(sudo -u zmanim-sky python3 -c 'import json;print(*sorted(json.load(open("config.json"))),sep="\n")')   # sections new in the example
 sudo cp deploy/*.service deploy/*.timer /etc/systemd/system/
@@ -694,6 +702,7 @@ for t in tests/test_*.py; do python3 "$t" > /dev/null 2>&1 || echo "FAILED: $t";
 | `test_terrain_alternates.py` | alternate horizon points on a stub terrain (a near ridge highest in standard refraction, a farther, higher one overtaking it in strong refraction) and `floorM` |
 | `test_moon_horizon.py` | moon horizons on analytic terrain: the Sun's output unchanged by `moon=1`, every moonrise / moonset direction of the 18.6-year cycle covered, the percentile in an area, the cache key |
 | `test_horizon_workers.py` | horizons computed in worker processes: real searches on a synthetic tile outside the API process, one computation per place when 8 ask at once (more than `api.max_threads`), cached answers quick while two vantage searches run, a killed worker reported once and the pool started anew, errors carried back, the search time learned from the worker |
+| `test_request_limits.py` | what requests alone cannot make the server do: a map tile's zoom checked before any arithmetic on it, non-finite parameters refused, at most `terrain.max_waiting` requests waiting and `terrain.max_jobs` computations queued (the rest told "computing" at once), old finished jobs dropped, nothing fetched or built on a nearly full disk (`terrain.min_free_gb`) while stored answers are served |
 | `test_horizon_pending.py` | a slow first horizon: answered 503 "computing" in time with an estimate from the work left (the tiles its rays cross), computed once in the background however often it is asked for, then served; the timings learned and kept; a failure reported once, then retried |
 | `test_area_answer.py` | an area's horizon answer: the same bytes as merging the parsed answer, kept in memory, quick when asked again |
 | `test_areas.py` | build_areas.py (whole countries, the municipal and finer geoBoundaries levels, the big sources streamed, `--only`, a failed source keeping a country's areas, a killed build resumed), the lookup by both rules, `area=auto` / `finest` (with and without `outline=1`), a rebuilt file swapped in |

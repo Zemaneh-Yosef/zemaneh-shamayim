@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+config.json
+config.json.bak
+config.json.tmp
+.env
+requirements.lock

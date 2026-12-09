@@ -68,6 +68,9 @@
     "worker_processes": true,
     "answer_within_s": 45.0,
     "tile_answer_within_s": 8.0,
+    "max_waiting": null,
+    "max_jobs": 100,
+    "min_free_gb": 2.0,
     "max_candidates": 1200,
     "moon_percentile": 90.0,
     "base": {
@@ -236,7 +239,7 @@
   "light_pollution": {
     "dir": "",
     "file": "lp_{row}_{col}_lerc.tif",
-    "url": "https://raw.githubusercontent.com/astertaylor/halakhic_calc/main/data/lp_{row}_{col}.tif",
+    "url": "https://raw.githubusercontent.com/astertaylor/halakhic_calc/c0974e59ccc552cc5334476415f1160125035ad0/data/lp_{row}_{col}.tif",
     "answer_within_s": 8.0,
     "convert": {
       "compress": "LERC_ZSTD",
@@ -314,6 +317,9 @@
     ],
     "max_abs_lat": 65.7,
     "max_days": 400,
+    "max_profile_jobs": 8,
+    "profiles_cache_size": 256,
+    "profiles_cache_s": 600,
     "max_threads": 64,
     "allow_origin": "*"
   }

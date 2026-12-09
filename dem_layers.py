@@ -35,6 +35,7 @@ are well under a metre in these regions and are not corrected.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import hashlib
 import json
@@ -63,6 +64,7 @@ N = 3601                    # samples per side, as in 1 arc-second .hgt (edges s
 STEP = 1.0 / 3600.0
 LAYERS_VERSION = 1          # bump if the tile format or the merge rule changes
 RETRY_S = 3600              # a tile built without an unreachable source is rebuilt after this long
+MAX_PARALLEL_BUILDS = 3     # tiles (and, apart, fine chunks) one process builds at once: each holds ~200 MB
 
 
 class SourceError(RuntimeError):
@@ -187,8 +189,22 @@ def layers_dir(cfg: dict) -> Path | None:
     return base / sig
 
 
+class KeyedLocks:
+    """A lock per key (a tile or chunk), made on first use and kept."""
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._locks: dict = {}
+
+    def __call__(self, key) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(key, threading.Lock())
+
+
 class Builder:
-    """Builds merged tiles. Thread-safe; datasets are opened lazily and kept open."""
+    """Builds merged tiles. Thread-safe: different tiles are fetched and merged side by side (their builds are
+    mostly waiting on the network), a tile by one thread at a time, and the results written one at a time.
+    Datasets are opened lazily and kept open, each set used by one thread at a time (GDAL's rule)."""
 
     def __init__(self, cfg_layers: dict, out_dir: Path, base_tiles: "terrain.Tiles | None"):
         import rasterio                                    # noqa: F401  (fail early if missing)
@@ -196,8 +212,11 @@ class Builder:
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.base = base_tiles
-        self.lock = threading.Lock()
-        self._datasets: dict[str, list] = {}
+        self.lock = threading.Lock()                       # held while a built tile is written
+        self.tile_locks = KeyedLocks()
+        self.slots = threading.BoundedSemaphore(MAX_PARALLEL_BUILDS)
+        self._idle: dict[str, list[list]] = {}             # source name -> opened sets of its static files, not in use
+        self._idle_lock = threading.Lock()
         self.env = {                                       # sensible defaults for remote VRTs / COGs
             "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
             "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.vrt,.TIF,.zip",
@@ -206,36 +225,52 @@ class Builder:
         }
 
     # -- sources -----------------------------------------------------------------------------------------
-    def _open(self, src: dict, lat_i: int, lon_i: int) -> list:
-        """Datasets of a source that may cover this tile. Static paths / globs are opened once and kept;
-        templated paths ("{...}") are opened for this tile only (the caller closes them)."""
+    @contextlib.contextmanager
+    def _static(self, src: dict):
+        """The datasets of a source's static paths / globs, for this thread alone until the block ends: a set
+        opened before and idle, else a new one. They are kept open."""
+        name = src["name"]
+        with self._idle_lock:
+            idle = self._idle.setdefault(name, [])
+            kept = idle.pop() if idle else None
+        if kept is None:
+            kept = self._open_static(src)
+        try:
+            yield kept
+        finally:
+            with self._idle_lock:
+                self._idle[name].append(kept)
+
+    def _open_static(self, src: dict) -> list:
         import rasterio
-        opts = src.get("open_options") or {}               # GDAL open options, e.g. {"OVERVIEW_LEVEL": "0"}
+        opts = src.get("open_options") or {}           # GDAL open options, e.g. {"OVERVIEW_LEVEL": "0"}
         static = [p for p in src["paths"] if "{" not in p]
+        paths: list[str] = []
+        for p in static:
+            p = os.path.expanduser(p)
+            if not p.startswith(("/", "/vsi", "<")) and "://" not in p and (HERE / p).exists():
+                p = str(HERE / p)                      # e.g. sources/ign-rgealti-5m.xml, shipped here
+            if any(ch in p for ch in "*?[") and not p.startswith("/vsi"):
+                paths += sorted(glob.glob(p))
+            else:
+                paths.append(p)
+        kept = []
+        for p in paths:
+            try:
+                kept.append(rasterio.open(p, **opts))
+            except Exception as e:
+                for ds in kept:
+                    ds.close()
+                raise SourceError(f"source {src['name']}: cannot open {p}: {e}") from e
+        if static and not kept:
+            raise SourceError(f"source {src['name']}: no files match {static}")
+        return kept
+
+    def _open_tile(self, src: dict, lat_i: int, lon_i: int) -> list:
+        """The datasets of a source's templated paths ("{...}") for this tile (the caller closes them)."""
+        import rasterio
+        opts = src.get("open_options") or {}
         templated = [p.format(**tile_fields(lat_i, lon_i)) for p in src["paths"] if "{" in p]
-
-        if src["name"] not in self._datasets:
-            paths: list[str] = []
-            for p in static:
-                p = os.path.expanduser(p)
-                if not p.startswith(("/", "/vsi", "<")) and "://" not in p and (HERE / p).exists():
-                    p = str(HERE / p)                      # e.g. sources/ign-rgealti-5m.xml, shipped here
-                if any(ch in p for ch in "*?[") and not p.startswith("/vsi"):
-                    paths += sorted(glob.glob(p))
-                else:
-                    paths.append(p)
-            kept = []
-            for p in paths:
-                try:
-                    kept.append(rasterio.open(p, **opts))
-                except Exception as e:
-                    for ds in kept:
-                        ds.close()
-                    raise SourceError(f"source {src['name']}: cannot open {p}: {e}") from e
-            if static and not kept:
-                raise SourceError(f"source {src['name']}: no files match {static}")
-            self._datasets[src["name"]] = kept
-
         per_tile = []
         for p in templated:
             try:
@@ -247,7 +282,7 @@ class Builder:
                 for ds in per_tile:
                     ds.close()
                 raise SourceError(f"source {src['name']}: cannot read {p}: {e}") from e
-        return self._datasets[src["name"]] + per_tile
+        return per_tile
 
     @staticmethod
     def _overlaps(ds, west, south, east, north) -> bool:
@@ -292,33 +327,30 @@ class Builder:
 
         west, south, east, north = bounds
         out = np.full((n, n), np.nan, dtype=np.float32)
-        opened = []
-        for lat_i, lon_i in tiles:
-            for ds in self._open(src, lat_i, lon_i):
-                if not any(ds is o for o in opened):
-                    opened.append(ds)
-        kept = self._datasets.get(src["name"], [])
-        try:
-            for ds in opened:
-                if not self._overlaps(ds, west, south, east, north):
-                    continue
-                tmp = np.full((n, n), np.nan, dtype=np.float32)
-                try:
-                    if src.get("max_valid") is not None:
-                        source, extra = self._below(ds, float(src["max_valid"]), (west, south, east, north))
-                        if source is None:                 # the window is empty: nothing of this file here
-                            continue
-                    else:
-                        source, extra = rasterio.band(ds, 1), {"src_nodata": ds.nodata}
-                    reproject(source=source, destination=tmp, dst_transform=transform, dst_crs="EPSG:4326",
-                              dst_nodata=np.nan, resampling=resampling, **extra)
-                except Exception as e:
-                    raise SourceError(f"source {src['name']}: reading {ds.name} for {label} failed: {e}") from e
-                take = np.isnan(out) & np.isfinite(tmp)
-                out[take] = tmp[take]
-        finally:
-            for ds in opened:                              # per-tile files are not reused
-                if not any(ds is k for k in kept):
+        with self._static(src) as kept:
+            opened = list(kept)
+            try:
+                for lat_i, lon_i in tiles:
+                    opened += self._open_tile(src, lat_i, lon_i)
+                for ds in opened:
+                    if not self._overlaps(ds, west, south, east, north):
+                        continue
+                    tmp = np.full((n, n), np.nan, dtype=np.float32)
+                    try:
+                        if src.get("max_valid") is not None:
+                            source, extra = self._below(ds, float(src["max_valid"]), (west, south, east, north))
+                            if source is None:                 # the window is empty: nothing of this file here
+                                continue
+                        else:
+                            source, extra = rasterio.band(ds, 1), {"src_nodata": ds.nodata}
+                        reproject(source=source, destination=tmp, dst_transform=transform, dst_crs="EPSG:4326",
+                                  dst_nodata=np.nan, resampling=resampling, **extra)
+                    except Exception as e:
+                        raise SourceError(f"source {src['name']}: reading {ds.name} for {label} failed: {e}") from e
+                    take = np.isnan(out) & np.isfinite(tmp)
+                    out[take] = tmp[take]
+            finally:
+                for ds in opened[len(kept):]:                  # per-tile files are not reused
                     ds.close()
         return out
 
@@ -397,19 +429,22 @@ class Builder:
 
         if not force and built() and not due():
             return stored()
-        # one build of a tile at a time, in this process (lock) and across the horizon worker processes
-        with self.lock, terrain.file_lock(self.out / ".locks" / terrain.tile_name(lat_i, lon_i)):
+        # one build of a tile at a time, among this process's threads and across the horizon worker processes
+        name = terrain.tile_name(lat_i, lon_i)
+        with self.tile_locks(name), terrain.file_lock(self.out / ".locks" / name):
             retry = not force and built()
             if retry and not due():                        # another process just retried it
                 return stored()
             if retry:
                 try:
-                    return self._build(lat_i, lon_i, f, sea, prov)
+                    with self.slots:
+                        return self._build(lat_i, lon_i, f, sea, prov)
                 except Exception as e:                     # keep the provisional tile, try again in an hour
                     prov.touch()
                     log.warning("%s: still provisional (%s)", terrain.tile_name(lat_i, lon_i), e)
                     return stored()
-            return self._build(lat_i, lon_i, f, sea, prov)
+            with self.slots:
+                return self._build(lat_i, lon_i, f, sea, prov)
 
     def _build(self, lat_i: int, lon_i: int, f: Path, sea: Path, prov: Path) -> "np.ndarray | None":
         from rasterio.transform import Affine
@@ -435,6 +470,14 @@ class Builder:
             else:                                          # no tile anywhere: open sea
                 dst[rest] = 0.0
                 stats["sea (no data)"] = float(rest.sum()) / dst.size
+        with self.lock:
+            return self._write(lat_i, lon_i, f, sea, prov, dst, stats, skipped, old, t0)
+
+    def _write(self, lat_i: int, lon_i: int, f: Path, sea: Path, prov: Path, dst: np.ndarray, stats: dict,
+               skipped: list, old, t0: float) -> "np.ndarray | None":
+        """The merged tile (or its marker) saved, its revision raised if the heights changed."""
+        name = terrain.tile_name(lat_i, lon_i)
+        plain = f.with_suffix(".plain")
         # built without a source that couldn't be read (e.g. FABDEM's server down): kept, as better than the
         # plain tiles, but provisional - rebuilt on first use after RETRY_S until every source answers
         if skipped:
@@ -599,7 +642,8 @@ class FineTiles:
         self.max = max_in_memory
         self.lock = threading.Lock()
         self.failed: dict[tuple[int, int], float] = {}     # chunk -> when a build failed (retried later)
-        self.build_lock = threading.Lock()                 # one chunk built at a time
+        self.chunk_locks = KeyedLocks()                    # a chunk is built by one thread at a time
+        self.slots = threading.BoundedSemaphore(MAX_PARALLEL_BUILDS)
 
     @property
     def step_m(self) -> float:
@@ -628,10 +672,11 @@ class FineTiles:
             return load_npy(f)
         if f.with_suffix(".none").exists() or self.builder is None:
             return None
-        with self.build_lock, terrain.file_lock(self.dir / ".locks" / self.chunk_name(k)):
+        with self.chunk_locks(k), terrain.file_lock(self.dir / ".locks" / self.chunk_name(k)):
             if f.exists() or f.with_suffix(".none").exists():
                 return self._load_or_build(k)
-            return self._build(k, f)
+            with self.slots:
+                return self._build(k, f)
 
     def failed_at(self, k: tuple[int, int]) -> float:
         """When a build of this chunk last failed (0: never): here, or in another process (a .failed marker:

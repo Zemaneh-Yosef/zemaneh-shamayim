@@ -55,7 +55,12 @@ def read_config(path: Path) -> dict:
 def write_config(path: Path, cfg: dict) -> None:
     tmp = path.with_suffix(".json.tmp")
     try:
-        tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+        # config.json holds tokens (Cloudflare, Earthdata): owner-only, whatever the umask
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(cfg, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except PermissionError:
         raise SystemExit(f"no permission to write {path}. Run it as the user that owns the server, e.g.\n"

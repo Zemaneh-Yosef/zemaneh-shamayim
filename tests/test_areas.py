@@ -633,13 +633,19 @@ def check_reload(tmp: Path, path: Path):
 
 
 def check_download_progress():
-    """Big downloads log a progress bar and still return every byte."""
+    """Big downloads log a progress bar and still write every byte; a cut-off one is an error."""
     import io
 
     class R(io.BytesIO):
         headers = {"Content-Length": str(25_000_000)}
     body = bytes(range(256)) * (25_000_000 // 256) + b"x" * (25_000_000 % 256)
-    assert build_areas.read_with_progress(R(body), "test") == body
+    out = io.BytesIO()
+    assert build_areas.read_with_progress(R(body), "test", out) == len(body) and out.getvalue() == body
+    try:
+        build_areas.read_with_progress(R(body[:1000]), "test", io.BytesIO())
+        raise AssertionError("a cut-off download")
+    except OSError:
+        pass
     print("download progress ok")
 
 

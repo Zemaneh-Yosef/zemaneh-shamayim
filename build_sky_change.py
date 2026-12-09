@@ -128,13 +128,20 @@ def read_h5_field(path: Path) -> np.ndarray:
 NASA_HOSTS = ("earthdata.nasa.gov", "eosdis.nasa.gov")
 
 
+def nasa_url(url: str) -> bool:
+    """An https URL on one of NASA's own hosts: the only place the Earthdata token is sent (a URL from the LAADS
+    listing, e.g. its downloadsLink, is checked before the token goes with it)."""
+    u = urlparse(url)
+    host = u.hostname or ""
+    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in NASA_HOSTS)
+
+
 class _NasaOnlyAuth(urllib.request.HTTPRedirectHandler):
     """Follows redirects, sending the Earthdata token on only to NASA's own hosts."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        host = urlparse(newurl).hostname or ""
-        if new is not None and not any(host == h or host.endswith("." + h) for h in NASA_HOSTS):
+        if new is not None and not nasa_url(newurl):
             new.remove_header("Authorization")
         return new
 
@@ -148,7 +155,7 @@ _OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.co
 def http_get(url: str, dest: Path | None, token: str = "", tries: int = 4):
     """GET url (into dest if given, else the body); Earthdata's bearer token if given."""
     hdr = {"User-Agent": "zmanim-sky-server build_sky_change.py"}
-    if token:
+    if token and nasa_url(url):
         hdr["Authorization"] = f"Bearer {token}"
     for i in range(tries):
         try:

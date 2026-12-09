@@ -56,6 +56,7 @@ import logging
 import math
 import threading
 import time
+import hashlib
 import urllib.error
 import urllib.request
 from collections import OrderedDict
@@ -408,6 +409,24 @@ def in_polygons(lons: np.ndarray, lats: np.ndarray, polygons) -> np.ndarray:
     return out
 
 
+MAX_TILE_BYTES = 64 << 20                                 # the atlas's largest tile is ~10 MB
+
+
+def verify_atlas_tile(url: str, data: bytes) -> None:
+    """A tile downloaded from the pinned atlas commit must match its git blob SHA-1 (atlas_manifest.py) before
+    GDAL reads it; other URLs (your own copies) are not checked."""
+    from atlas_manifest import ATLAS_BLOBS, ATLAS_COMMIT
+    if ATLAS_COMMIT not in url:
+        return
+    fname = Path(urlparse(url).path).name
+    want = ATLAS_BLOBS.get(fname)
+    if want is None:
+        raise RuntimeError(f"light-pollution tile {fname} is not in the atlas manifest; not kept")
+    got = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    if len(data) != want[1] or got != want[0]:
+        raise RuntimeError(f"light-pollution tile {fname} failed its checksum; not kept")
+
+
 class LightPollution:
     """Atlas tiles on disk (downloaded on first use if allowed), read one window at a time."""
 
@@ -492,11 +511,14 @@ class LightPollution:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": self.ua})
                 with urllib.request.urlopen(req, timeout=300) as r:
-                    data = r.read()
+                    data = r.read(MAX_TILE_BYTES + 1)
             except urllib.error.HTTPError as e:
-                raise RuntimeError(f"could not download light-pollution tile {name} from {url}: HTTP {e.code}") from e
+                raise RuntimeError(f"could not download light-pollution tile {name}: HTTP {e.code}") from e
             except urllib.error.URLError as e:
-                raise RuntimeError(f"could not download light-pollution tile {name} from {url}: {e.reason}") from e
+                raise RuntimeError(f"could not download light-pollution tile {name}: {e.reason}") from e
+            if len(data) > MAX_TILE_BYTES:
+                raise RuntimeError(f"light-pollution tile {name} is larger than {MAX_TILE_BYTES >> 20} MB; not kept")
+            verify_atlas_tile(url, data)
             self.dir.mkdir(parents=True, exist_ok=True)
             tmp = raw.with_name(raw.name + ".download")
             tmp.write_bytes(data)

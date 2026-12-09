@@ -168,6 +168,25 @@ def main():
     check(2 <= len(nodes) <= 14 and terrain_base.anchor_for(*spot) in [n for n, _ in nodes],
           f"build: the nodes a 15 km place uses, with the band below 31 N it reaches ({len(nodes)})")
 
+    # a `build` run's shared samples: the same surfaces as each built alone, neighbours sampled once
+    class Sampled(Bumpy):
+        points = 0
+
+        def heights(self, lat, lon):
+            Sampled.points += np.size(lat)
+            return super().heights(lat, lon)
+    band, row, col = terrain_base.anchor_for(*spot)
+    nodes3 = [(band, row, col), (band, row, col + terrain_base.ANCHOR_CELLS),
+              (band, row - terrain_base.ANCHOR_CELLS, col)]
+    alone = [terrain_base.Surface(Sampled(), nd, s) for nd in nodes3]
+    n_alone, Sampled.points = Sampled.points, 0
+    samples = terrain_base.LatticeSamples(Sampled())
+    shared = [terrain_base.Surface(Sampled(), nd, s, samples=samples) for nd in nodes3]
+    worst = max(float(np.max(np.abs(x.z - y.z))) + float(np.max(np.abs(x.z_check - y.z_check)))
+                for x, y in zip(alone, shared))
+    check(worst < 1e-6 and Sampled.points < 0.45 * n_alone,
+          f"shared samples: the same surfaces ({worst:.1e} m), {Sampled.points} points sampled of {n_alone}")
+
     # the morphology itself: an opening removes a 1-cell spike, keeps a block wider than the disk
     a = np.zeros((41, 41)); a[20, 20] = 9; a[5:15, 5:15] = 4
     o = terrain_base.opening(a, 2)
