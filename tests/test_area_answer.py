@@ -10,7 +10,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import serve  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
 
 FAILS = []
 

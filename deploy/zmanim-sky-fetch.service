@@ -33,7 +33,7 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 LimitNOFILE=16384
 MemoryMax=50%
-ExecStart=/opt/zmanim-sky-server/venv/bin/python fetch_gfs.py
+ExecStart=/opt/zmanim-sky-server/venv/bin/python -m zemaneh_shamayim.weather.fetch_gfs
 # a full cycle is a few hundred requests with a polite delay between them
 TimeoutStartSec=2h
 Nice=10

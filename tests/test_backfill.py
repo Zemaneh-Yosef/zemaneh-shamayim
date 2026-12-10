@@ -20,10 +20,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-import backfill_gfs  # noqa: E402
-import fetch_gfs  # noqa: E402
-from climatology import ClimGrid, archived_cycles, clim_dir  # noqa: E402
-from common import Cycle, cycle_field_names, field_names, forecast_hours, load_config, near_fields  # noqa: E402
+from zemaneh_shamayim.weather import backfill_gfs  # noqa: E402
+from zemaneh_shamayim.weather import fetch_gfs  # noqa: E402
+from zemaneh_shamayim.weather.climatology import ClimGrid, archived_cycles, clim_dir  # noqa: E402
+from zemaneh_shamayim.common import Cycle, cycle_field_names, field_names, forecast_hours, load_config, near_fields  # noqa: E402
 from make_synthetic import write as write_grib  # noqa: E402
 
 REGION = {"name": "nyc", "north": 43.0, "south": 38.0, "west": -78.0, "east": -68.0}

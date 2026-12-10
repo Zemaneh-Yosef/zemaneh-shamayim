@@ -19,8 +19,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import dem_layers  # noqa: E402
-import terrain  # noqa: E402
+from zemaneh_shamayim.terrain import dem_layers  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
 
 OBS = (31.6, 35.3)
 KX = 111195.0 * math.cos(math.radians(OBS[0]))          # m per degree of longitude
@@ -91,7 +91,7 @@ def main():
         # per-place version: what the fine data adds to a horizon there (serve.Horizons.fine_version)
         import time
         from types import SimpleNamespace
-        import serve
+        from zemaneh_shamayim.server import serve
         check(ft.version(31.58, 35.28, 31.62, 35.32) == ft.sig, "version: the signature where it has data")
         check(ft.version(31.85, 35.85, 31.9, 35.9) is None, "version: None where no source covers")
         hz = SimpleNamespace(fine={"sig": ft.sig, "km": ft.max_km}, tiles=tiles)
@@ -110,7 +110,7 @@ def main():
         # Horizons.compute: the fine version in the answer, and an uncovered place's cache key as with it off
         import gzip
         import json
-        from common import load_config
+        from zemaneh_shamayim.common import load_config
         cfg_path = tmp / "config.json"
         terr = {"tiles_dir": str(tiles_dir), "tiles_url": "", "max_km": 25.0}
         cfg_path.write_text(json.dumps({"data_dir": str(tmp / "h-on"), "terrain": {**terr, "fine": fine_cfg}}))

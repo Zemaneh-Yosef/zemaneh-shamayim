@@ -26,8 +26,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import terrain  # noqa: E402
-import terrain_base  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
+from zemaneh_shamayim.terrain import terrain_base  # noqa: E402
 
 OBS = (31.0, 35.0)
 KX = 111195.0 * math.cos(math.radians(OBS[0]))

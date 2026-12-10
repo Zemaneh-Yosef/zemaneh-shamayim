@@ -83,7 +83,7 @@ cd zemaneh-shamayim
 python3 -m venv venv
 venv/bin/pip install numpy             # Windows: venv\Scripts\pip
 cp config.example.json config.json     # then set "data_dir" to a folder you can write, e.g. "./data"
-venv/bin/python serve.py               # listens on 127.0.0.1:8787
+venv/bin/python -m zemaneh_shamayim.server.serve               # listens on 127.0.0.1:8787
 ```
 
 In another terminal:
@@ -122,20 +122,25 @@ What a local run without more setup does *not* have:
 `make_horizon.py` computes the same horizon without the server, from the same terrain: it reads the server's
 config (`--config`, default the file `serve.py` reads) and builds the merged bare-earth layers, the fine
 near-range terrain and the plain tiles through `server_terrain.py`, as the server does:
-`venv/bin/python make_horizon.py 31.7486 35.2374 --out armon.json`. It only reads: layer tiles and fine chunks
+`venv/bin/python -m zemaneh_shamayim.terrain.make_horizon 31.7486 35.2374 --out armon.json`. It only reads: layer tiles and fine chunks
 that are not built are not built. Where the config is not readable (it is 0600 and holds secrets), `--layers DIR`
 (the server's `<terrain.layers.dir>/<signature>` folder), `--fine DIR` and `--tiles DIR` name the terrain
 folders directly; `--srtm` uses raw SRTM only, for comparisons. See the docstring of `make_horizon.py`.
 
 ## What's in the repository
 
-All the Python files sit at the top level and share `config.json` (or the file in `$ZMANIM_SKY_CONFIG`).
+The code is the `zemaneh_shamayim` package, one folder per domain. Every module that is also a command runs with
+`python3 -m zemaneh_shamayim.<folder>.<module>` from the repository folder; all of them share `config.json` there
+(or the file in `$ZMANIM_SKY_CONFIG`).
 
-| file | role |
+| `zemaneh_shamayim/` | role |
 |---|---|
-| `serve.py` | the HTTP API (all the `/v1/...` endpoints) |
 | `common.py` | config, storage layout, sun position and geodesy shared by everything |
-| **Weather** | |
+| **`server/`** | |
+| `serve.py` | the HTTP API (all the `/v1/...` endpoints) |
+| `cdn.py` | caching headers and Cloudflare purges |
+| `prebuild.py` | terrain and horizons ahead of requests ([Building ahead](#building-ahead)) |
+| **`weather/`** | |
 | `fetch_gfs.py` | downloads each new GFS forecast cycle for your regions (run by a timer) |
 | `fetch_gefs.py` | downloads the GEFS ensemble (optional, its own timer) |
 | `backfill_gfs.py` | fills your own climatology from NOAA's archive of past GFS runs (by hand, once) |
@@ -143,23 +148,27 @@ All the Python files sit at the top level and share `config.json` (or the file i
 | `climatology.py` | typical profiles by month and time of day; builds a path profile from any source |
 | `weather_guard.py` | rejects weather files with physically impossible values |
 | `climate_envelope.py` | the range of near-surface air per 5° cell and month, for the website's check on forecasts (`/v1/climate-envelope`) |
+| `haze_calibration.py` | the CAMS haze factor from AERONET stations |
 | `suggest_region.py` | works out a region box from the places you serve and saves it to the config |
-| **Terrain** | |
+| **`terrain/`** | |
 | `terrain.py` | the horizon computation: elevation tiles, lines of sight, vantage-point search |
+| `terrain_base.py` | the base level's surfaces |
 | `dem_layers.py` | merged bare-earth tiles (`terrain.layers`) and fine terrain (`terrain.fine`); `build`, `info`, `test-fine` |
+| `server_terrain.py` | the terrain the server and `make_horizon.py` share, built from the config |
 | `make_horizon.py` | `/v1/horizon` from the command line, from the server's terrain |
 | `terrain_tiles.py`, `cesium_terrain.py` | the terrain as web-map tiles and as Cesium quantized-mesh, for the 3D view |
-| **Areas and the night sky** | |
+| `fetch_deltadtm.py` | mirrors DeltaDTM tiles out of 4TU's zips |
+| **`areas/`** | |
 | `areas.py`, `build_areas.py` | official areas: the lookup, and building `areas.sqlite` for the whole world |
-| `light_pollution.py`, `build_sky_measurements.py`, `build_sky_change.py` | sky brightness from the World Atlas, Globe at Night's meter readings, and each place's change since the atlas from NASA's yearly night lights |
-| `haze_calibration.py` | the CAMS haze factor from AERONET stations |
-| `cdn.py` | caching headers and Cloudflare purges |
-| **Validation only** | |
+| **`light/`** | |
+| `light_pollution.py`, `atlas_manifest.py`, `build_sky_measurements.py`, `build_sky_change.py` | sky brightness from the World Atlas, Globe at Night's meter readings, and each place's change since the atlas from NASA's yearly night lights |
+| **`validation/`** | |
 | `era5_profiles.py`, `sonde_profiles.py`, `observations.py`, `ims_dawn.py` | past air (ERA5, radiosondes, IMS stations) and observed sunrises, for [Validation](docs/validation.md) |
-| **Folders** | |
-| `prebuild.py` | terrain and horizons ahead of requests ([Building ahead](#building-ahead)) |
+
+| folder | |
+|---|---|
 | `deploy/` | systemd units and timers, the nginx location, `prebuild.sh` and its lists of places and regions |
-| `sources/` | GDAL descriptions of remote elevation sources (IGN's WMS) |
+| `sources/` | GDAL descriptions of remote elevation sources (IGN's WMS), DeltaDTM's skip list |
 | `tests/` | the test suite ([Tests](#tests)) |
 | `docs/` | [How it works](docs/how-it-works.md) and [Validation](docs/validation.md) |
 
@@ -204,10 +213,10 @@ Let the helper compute the box from the places you serve (a few outlying ones ar
 it into config.json. You never enter paths or azimuths: the API computes those per request.
 
 ```sh
-sudo -u zmanim-sky venv/bin/python suggest_region.py israel 31.78,35.22 32.08,34.78 29.56,34.95 32.97,35.50 --save
-sudo -u zmanim-sky venv/bin/python suggest_region.py france 51.09,2.55 48.38,-4.79 43.39,-1.78 42.43,3.17 43.70,7.27 48.97,8.23 41.39,9.16 --save
-sudo -u zmanim-sky venv/bin/python suggest_region.py --list          # what is configured
-sudo -u zmanim-sky venv/bin/python suggest_region.py --remove conus  # drop one
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.suggest_region israel 31.78,35.22 32.08,34.78 29.56,34.95 32.97,35.50 --save
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.suggest_region france 51.09,2.55 48.38,-4.79 43.39,-1.78 42.43,3.17 43.70,7.27 48.97,8.23 41.39,9.16 --save
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.suggest_region --list          # what is configured
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.suggest_region --remove conus  # drop one
 ```
 
 Or by name. It tries OpenStreetMap's Nominatim (free, no key), then GeoNames (if `geonames_username`
@@ -218,9 +227,9 @@ that "Georgia" is the one you meant. A country with territories elsewhere (Franc
 points instead, as above.
 
 ```sh
-sudo -u zmanim-sky venv/bin/python suggest_region.py Israel --save              # saved as "israel"
-sudo -u zmanim-sky venv/bin/python suggest_region.py "New York City" --save     # saved as "new-york-city"
-sudo -u zmanim-sky venv/bin/python suggest_region.py tristate "New York City" Philadelphia --save
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.suggest_region Israel --save              # saved as "israel"
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.suggest_region "New York City" --save     # saved as "new-york-city"
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.suggest_region tristate "New York City" Philadelphia --save
 ```
 
 Without `--save` it only prints the box. Several small boxes cost less than one huge one: save far-apart
@@ -234,7 +243,7 @@ unchanged and downloading only new ones, and the API switches over when that fin
 A first run by hand shows it working (10–20 minutes for a full cycle of the default regions):
 
 ```sh
-sudo -u zmanim-sky venv/bin/python fetch_gfs.py
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.fetch_gfs
 ```
 
 Then the services:
@@ -287,8 +296,8 @@ GFS-detail typical profiles averaged over recent years, instead of the NOAA fall
 run for a year:
 
 ```sh
-sudo -u zmanim-sky venv/bin/python backfill_gfs.py --dry-run
-sudo -u zmanim-sky nohup venv/bin/python backfill_gfs.py > backfill.log 2>&1 &
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.backfill_gfs --dry-run
+sudo -u zmanim-sky nohup venv/bin/python -m zemaneh_shamayim.weather.backfill_gfs > backfill.log 2>&1 &
 tail -n 5 backfill.log                      # "... added (37/1054); 1.4 GB so far, 3.2 MB/s, about 11.5 h left"
 ```
 
@@ -364,8 +373,8 @@ there, or Canada), which come first in the layers so DeltaDTM would never be rea
 is ~5,900 tiles, ~17 GB:
 
 ```sh
-sudo -u zmanim-sky nohup venv/bin/python fetch_deltadtm.py /var/lib/zmanim-sky/deltadtm-v1-1 > deltadtm.log 2>&1 &
-sudo -u zmanim-sky venv/bin/python fetch_deltadtm.py /var/lib/zmanim-sky/deltadtm-v1-1 --continent Europe   # or one zip
+sudo -u zmanim-sky nohup venv/bin/python -m zemaneh_shamayim.terrain.fetch_deltadtm /var/lib/zmanim-sky/deltadtm-v1-1 > deltadtm.log 2>&1 &
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.fetch_deltadtm /var/lib/zmanim-sky/deltadtm-v1-1 --continent Europe   # or one zip
 ```
 
 Then set `"enabled": true` on `deltadtm-v1-1`. (A mirror rewritten with everything at or above 20 m set to
@@ -411,11 +420,11 @@ in the year's sun and moon directions; `--radius-km` for a city's own extent; wi
 `build` downloads the plain 1″ tiles instead):
 
 ```sh
-sudo -u zmanim-sky venv/bin/python dem_layers.py build --around 40.609283058016736 -73.96828881865329   # New York: tiles for a 150 km horizon
-sudo -u zmanim-sky venv/bin/python dem_layers.py build --around 34.09 -118.40 --horizon --radius-km 20   # Los Angeles: those its rays cross
-sudo -u zmanim-sky venv/bin/python dem_layers.py build --around 31.7683 35.2137    # Jerusalem
-sudo -u zmanim-sky venv/bin/python dem_layers.py info N40W074                      # which source filled what
-sudo -u zmanim-sky venv/bin/python dem_layers.py slim      # tiles built before .plain markers: copies of the plain tile -> markers
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers build --around 40.609283058016736 -73.96828881865329   # New York: tiles for a 150 km horizon
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers build --around 34.09 -118.40 --horizon --radius-km 20   # Los Angeles: those its rays cross
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers build --around 31.7683 35.2137    # Jerusalem
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers info N40W074                      # which source filled what
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers slim      # tiles built before .plain markers: copies of the plain tile -> markers
 ```
 
 Adding a source's files later (FABDEM for a new country, where the tiles were built from the default tiles
@@ -423,7 +432,7 @@ until then) doesn't change tiles already built. Rebuild those, then restart the 
 memory); only horizons reaching a tile whose heights changed are recomputed and re-fetched by the app:
 
 ```sh
-sudo -u zmanim-sky venv/bin/python dem_layers.py build --bbox 41 -6 52 10 --force --existing   # France's built tiles
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers build --bbox 41 -6 52 10 --force --existing   # France's built tiles
 sudo systemctl restart zmanim-sky-api
 ```
 
@@ -431,9 +440,9 @@ sudo systemctl restart zmanim-sky-api
 sources. Try a source at a place first (nothing is kept), then build the places you serve, then turn it on:
 
 ```sh
-sudo -u zmanim-sky venv/bin/python dem_layers.py test-fine 48.8566 2.3522 --example    # Paris, with the example's sources
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers test-fine 48.8566 2.3522 --example    # Paris, with the example's sources
 sudo -u zmanim-sky nohup deploy/prebuild.sh --fine --example > prebuild.log 2>&1 &   # the main communities (~750 chunks, ~3.5 GB)
-sudo -u zmanim-sky venv/bin/python dem_layers.py build-fine --around 48.8566 2.3522 --km 25 --example   # or one place
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.dem_layers build-fine --around 48.8566 2.3522 --km 25 --example   # or one place
 sudo cp config.json config.json.bak
 sudo -u zmanim-sky venv/bin/python -c "
 import json
@@ -504,7 +513,7 @@ recomputes. A surface reads about 30 1° tiles and takes 5-10 s to build. It is 
 (`<data_dir>/base-surfaces`, ~50-100 KB each) and rebuilt only when a merged tile under it is first built or
 rebuilt. `deploy/prebuild.sh` builds them ahead of time ([Building ahead](#building-ahead)): all of Israel
 (`deploy/prebuild-regions.txt`; ~260 surfaces, ~30-40 min, ~20 MB) and, through the horizons it asks for, every
-place visitors use; or one place with `venv/bin/python terrain_base.py build --around LAT LON --radius-km R`
+place visitors use; or one place with `venv/bin/python -m zemaneh_shamayim.terrain.terrain_base build --around LAT LON --radius-km R`
 (`--bbox S,W,N,E` for a region, `--count` to only count). A run samples the cells neighbouring surfaces share
 once and builds `--jobs` of them at a time (default `terrain.max_parallel`). A surface reads the 1″ tiles alone, not the fine
 terrain, out to ~245 km (150 km of view plus the 80 km it removes), so building one far from the places
@@ -617,9 +626,9 @@ horizon algorithm (an upgrade) or a merged tile's revision (`dem_layers.py build
 override. Without them a change is only logged ("CDN purge needed"); purge in the dashboard then. By hand:
 
 ```sh
-sudo -u zmanim-sky venv/bin/python cdn.py purge terrain        # or areas, weather, lightpol, haze, climate; all
-sudo -u zmanim-sky venv/bin/python cdn.py purge --everything   # the whole zone, website included
-sudo -u zmanim-sky venv/bin/python cdn.py status
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cdn purge terrain        # or areas, weather, lightpol, haze, climate; all
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cdn purge --everything   # the whole zone, website included
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cdn status
 ```
 
 Browsers keep what they have for up to a day after a purge. The apps' stored horizons don't depend on
@@ -675,11 +684,12 @@ A modest VPS is enough: the server mostly needs disk and bandwidth, not CPU.
 ### Tests
 
 The tests need no network; each is a plain script. Those marked (rasterio) need it installed. From a checkout,
-one test or all of them:
+on Linux, macOS or Windows, one test, all of them, or those whose names contain a word:
 
 ```sh
 python3 tests/test_e2e.py
-for t in tests/test_*.py; do python3 "$t" > /dev/null 2>&1 || echo "FAILED: $t"; done
+python3 tests/run_all.py
+python3 tests/run_all.py terrain light     # -v shows each test's output
 ```
 
 <details>
@@ -717,6 +727,10 @@ for t in tests/test_*.py; do python3 "$t" > /dev/null 2>&1 || echo "FAILED: $t";
 | `test_prebuild.py` | `prebuild.py`: real horizons computed by the API on a synthetic slope (a point, a height with its own eye, a radius, a small box, the moon's, an official area's) read back from its cache files and asked for again, each the same cache entry with nothing new computed (an area's box asked for as the area); a 503 asked again after its `retryAfterS`; one horizon per area the city rule picks in a region; and a dry run doing nothing |
 | `test_era5.py` | ERA5 profiles for past dates on synthetic NetCDF files in both CDS layouts (what is requested, time interpolation, ground-following, the command line) |
 | `test_sonde.py` | radiosonde profiles on a synthetic IGRA file (missing heights and values IGRA's quality control removed, the three versions, which sounding a date gets) |
+| `test_observations.py` | each of Keller's observation formats (`.DAT`, `.001`, the spreadsheet through a stand-in for xlrd, Golan's and Zuriel's CSVs), leap days, and the CSV written from several files |
+| `test_ims_dawn.py` | dawn temperatures against a local stand-in for IMS's API: the nearest record and the coldest in the two hours before, a day without data, the cache, a refused token, `--list` |
+| `test_fetch_deltadtm.py` | DeltaDTM tiles read out of a zip served by byte ranges: the skip and only lists, a rerun fetching nothing again |
+| `test_server_terrain.py` | the terrain built from the config: plain SRTM, a merged-tiles folder (sea markers, the share that isn't bare earth, tile revisions), and nothing built with builds=False |
 
 `tests/make_synthetic.py` and `tests/make_synthetic_ncep.py` write the fake GRIB and NetCDF files the weather
 tests read.

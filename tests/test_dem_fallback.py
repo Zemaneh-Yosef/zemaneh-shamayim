@@ -30,8 +30,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import dem_layers  # noqa: E402
-import terrain  # noqa: E402
+from zemaneh_shamayim.terrain import dem_layers  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
 
 SEA_LAT = 31.9
 FOREST_LON = 35.7

@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import build_sky_measurements as b  # noqa: E402
+from zemaneh_shamayim.light import build_sky_measurements as b  # noqa: E402
 
 
 def check(cond, msg):

@@ -17,9 +17,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-import fetch_gfs  # noqa: E402
-import weather_guard as wg  # noqa: E402
-from common import Cycle, field_names, forecast_hours, load_config  # noqa: E402
+from zemaneh_shamayim.weather import fetch_gfs  # noqa: E402
+from zemaneh_shamayim.weather import weather_guard as wg  # noqa: E402
+from zemaneh_shamayim.common import Cycle, field_names, forecast_hours, load_config  # noqa: E402
 from make_synthetic import write  # noqa: E402
 
 REGION = {"name": "nyc", "north": 43.0, "south": 38.0, "west": -78.0, "east": -68.0}

@@ -14,7 +14,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import sonde_profiles as sp  # noqa: E402
+from zemaneh_shamayim.validation import sonde_profiles as sp  # noqa: E402
 
 
 def check(cond, msg):

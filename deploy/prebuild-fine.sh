@@ -19,4 +19,4 @@ while [ $# -gt 0 ]; do
 done
 [ "$FINE" = 1 ] && ARGS+=(--fine)
 echo "prebuild-fine.sh is now deploy/prebuild.sh; running: prebuild.py ${ARGS[*]}" >&2
-exec venv/bin/python prebuild.py "${ARGS[@]}"
+exec venv/bin/python -m zemaneh_shamayim.server.prebuild "${ARGS[@]}"

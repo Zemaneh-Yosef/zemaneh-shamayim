@@ -33,7 +33,7 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 LimitNOFILE=16384
 MemoryMax=50%
-ExecStart=/opt/zmanim-sky-server/venv/bin/python fetch_gefs.py
+ExecStart=/opt/zmanim-sky-server/venv/bin/python -m zemaneh_shamayim.weather.fetch_gefs
 # ~1250 requests per region with a polite delay between them
 TimeoutStartSec=4h
 Nice=10

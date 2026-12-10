@@ -17,9 +17,9 @@ import numpy as np  # noqa: E402
 import rasterio  # noqa: E402
 from rasterio.transform import from_origin  # noqa: E402
 
-import build_sky_change as bsc  # noqa: E402
-import light_pollution as lpm  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.light import build_sky_change as bsc  # noqa: E402
+from zemaneh_shamayim.light import light_pollution as lpm  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 
 COARSE = 0.25   # degrees: a small global grid (720 x 1440) for the convolution tests
 
@@ -141,7 +141,7 @@ def test_server(tmp: Path):
                               "measurements": {"file": str(tmp / "none.json"),
                                                "globe_at_night_file": str(tmp / "none2.json")}}
     lp = lpm.LightPollution(cfg)
-    lp.point = lambda lat, lon: {"lat": lat, "lon": lon, "coverage": True, "atlasMcdM2": 8.0, "pixel": None}
+    lp.point = lambda lat, lon, **_: {"lat": lat, "lon": lon, "coverage": True, "atlasMcdM2": 8.0, "pixel": None}
     # no change file yet: the regional trend, as before
     t = lp.estimate(40.72, -73.81, year=2026)
     assert t["correction"]["method"] == "trend", t["correction"]
@@ -157,7 +157,7 @@ def test_server(tmp: Path):
     assert lp.estimate(40.72, -73.81, year=2024)["correction"]["extrapolated"] is False
     # a dimmer place (from orbit) gets dimmer; a place the file doesn't cover falls back to the trend. (A rebuilt
     # file is picked up by its new size / time; Windows can't replace a file that is open, so close it here.)
-    lp.change.close()
+    lp.close()
     write_change(tmp / "lp" / "sky-change.tif", 0.8, year=2025)
     d = lp.estimate(40.72, -73.81, year=2025)["correction"]
     assert d["method"] == "satellite" and d["dataYear"] == 2025 and math.isclose(d["factor"], 0.8, rel_tol=1e-3), d
@@ -176,7 +176,8 @@ def test_server(tmp: Path):
     lp2.point = lp.point
     (tmp / "none.json").unlink()
     assert lp2.estimate(40.72, -73.81, year=2025)["correction"]["method"] == "trend"
-    lp.change.close()
+    assert lp2.change.ds is None, "a change file switched off is never opened (the calibration used to open it)"
+    lp.close(); lp2.close()
     print("ok: server correction")
 
 
@@ -190,7 +191,7 @@ def test_calibration(tmp: Path):
                               "measurements": {"file": str(tmp / "cal.json"), "globe_at_night_file": str(tmp / "none3.json")}}
     lp = lpm.LightPollution(cfg)
     # bright west of 74.5 W, dark east of it
-    lp.point = lambda lat, lon: {"lat": lat, "lon": lon, "coverage": True, "atlasMcdM2": 4.0 if lon < -74.5 else 0.3,
+    lp.point = lambda lat, lon, **_: {"lat": lat, "lon": lon, "coverage": True, "atlasMcdM2": 4.0 if lon < -74.5 else 0.3,
                                  "pixel": None}
     write_change(tmp / "lpc" / "sky-change.tif", 1.21)
     sat = lambda y: 1.21 ** ((y - 2014) / 10)
@@ -220,7 +221,7 @@ def test_calibration(tmp: Path):
     lp2.point = lp.point
     (tmp / "cal.json").write_text(json.dumps({"measurements": ms}))
     assert "calibration" not in lp2.estimate(40.9, -73.1, year=2026)["correction"]
-    lp.change.close(); lp2.change.close()
+    lp.close(); lp2.close()
     print("ok: satellite calibration")
 
 

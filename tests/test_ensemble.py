@@ -17,11 +17,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-import fetch_gefs  # noqa: E402
-import fetch_gfs  # noqa: E402
-import serve  # noqa: E402
-from climatology import ClimGrid, MOMENT_VARS, clim_dir, sigma_members  # noqa: E402
-from common import Cycle, forecast_hours, load_config  # noqa: E402
+from zemaneh_shamayim.weather import fetch_gefs  # noqa: E402
+from zemaneh_shamayim.weather import fetch_gfs  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.weather.climatology import ClimGrid, MOMENT_VARS, clim_dir, sigma_members  # noqa: E402
+from zemaneh_shamayim.common import Cycle, forecast_hours, load_config  # noqa: E402
 from make_synthetic import write  # noqa: E402
 
 REGION = {"name": "nyc", "north": 43.0, "south": 38.0, "west": -78.0, "east": -68.0}

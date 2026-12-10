@@ -1,0 +1,903 @@
+"""Terrain horizons for visible sunrise / sunset, from SRTM-format elevation tiles.
+
+Tiles come from the AWS Terrain Tiles "skadi" set (1 arc-second, free, no key; US data from USGS 3DEP,
+elsewhere mainly SRTM), are downloaded on first use and kept in a cache folder. Over open sea there is
+no tile; such places are sea level (0 m). With terrain.layers configured, merged bare-earth tiles from
+dem_layers.py (3DEP, MRDEM, FABDEM, ...) are used instead wherever they exist.
+
+horizon_for_point():  the horizon (the highest-angle terrain point, every 0.1 deg of azimuth across
+                      the year's sunrise and sunset directions) seen from one observer.
+vantage_search():     all grid points within a radius, keeping the few that - in some direction - have
+                      the lowest horizon, i.e. give the earliest sunrise / latest sunset there.
+
+moon_horizon():       with moon=True, a "moon" entry: ONE composite horizon over the Moon's wider range of
+                      directions. At each azimuth it is the horizon of the spot at the `moon_percentile`
+                      (default 90th) percentile of horizon height among all the area's spots - a HIGH
+                      horizon, i.e. a late moonrise / early moonset. Birkat halevana needs the Moon actually
+                      seen, so the time printed for a neighbourhood is when nearly all of it (not its best
+                      spot) can see the Moon; the percentile keeps a few spots at the foot of a slope from
+                      setting the time for everyone. The sun's output is unchanged.
+
+Why a composite rather than vantage points: the 90th-percentile spot changes every few degrees on rolling
+terrain (a 3 km box needed 100+ spots to represent it), while the Moon's position barely depends on which
+spot in a few km it is seen from. So each azimuth carries its own spot's terrain point and eye height, and
+`tiltDeg`: how much higher the Moon stands from that spot than from the reference point (the spot is
+s metres from it towards bearing B: s/R * cos(azimuth - B)), so the client computes the Moon once.
+
+With terrain.fine configured (dem_layers.FineTiles: e.g. USGS 3DEP 1/3", ~10 m), the observer's ground and
+the terrain within its max_km come from that finer model, sampled every one of its cells; the 1" tiles fill
+whatever it doesn't cover.
+
+Terrain closer than min_km to an observer is ignored ("near obstructions removed"): buildings, trees
+and the observer's own surroundings, which the elevation data represents badly.
+The highest point is chosen with a standard refraction coefficient (k = 0.13); the calculator then
+traces the real refraction to it. Which point is highest depends on the air, though: under strong
+refraction (an inversion) a farther, higher ridge can overtake a nearer one, and in superadiabatic air the
+reverse. So each sunrise / sunset entry also carries `alternates`, [[distanceKm, heightM], ...], the points
+that are highest for some other coefficient in K_ALTERNATES (only where they differ from the main point);
+the calculator traces each in the day's air and takes the highest.
+
+Each entry also carries `floorM`: the lowest surface the line of sight crosses on its way out to the
+farthest of its points (the terrain from min_km out, raised to sea level over the sea as below). The
+calculator lets rays come down no lower than that: a lake's own surface (Lake Michigan, 176 m), a valley
+floor, or the sea; before version 3 it used sea level everywhere above it, so rays to a far shore could
+pass beneath a lake.
+"""
+from __future__ import annotations
+
+import gzip
+import logging
+import contextlib
+import math
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+
+from zemaneh_shamayim.common import load_npy
+
+log = logging.getLogger("terrain")
+
+# Bump when a change here alters the horizons computed from the same terrain data (selection, sampling,
+# floors, ...): it is part of serve.py's cache key, so cached horizons are recomputed. Version 1 leaves the
+# key as it always was, so existing caches stay valid.
+ALGO_VERSION = 5                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
+                                    # 5: groundM, and the base level's candidates (terrain_base.py)
+
+R_EARTH = 6371008.8
+K_SELECT = 0.13
+REFF = R_EARTH / (1 - K_SELECT)
+# Refraction coefficients the alternates are chosen with: from superadiabatic air over hot ground through
+# strong surface inversions (k = 1 is a ray as curved as the Earth)
+K_ALTERNATES = (-0.2, 0.0, 0.3, 0.6, 0.9)
+SKADI = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz"
+
+# Called as f(kind, seconds) after each piece of terrain is fetched or built: "skadi" (a 1" tile downloaded),
+# "tile" (a merged 1" tile built, dem_layers.Builder), "fine" (a fine chunk built, dem_layers.FineTiles). The
+# server (serve.HorizonTiming) learns from them how long a place's first horizon will take.
+TIMING_LISTENERS: list = []
+
+
+def report_timing(kind: str, seconds: float) -> None:
+    for f in TIMING_LISTENERS:
+        try:
+            f(kind, seconds)
+        except Exception as e:                             # bookkeeping never fails the terrain
+            log.debug("timing listener failed: %s", e)
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    """Held by one process at a time (common.exclusive): horizons are built in worker processes
+    (serve.Horizons), and two of them must not download or build the same tile at once. The lock file stays
+    (empty) in a .locks folder beside the data."""
+    from zemaneh_shamayim.common import exclusive
+    with exclusive(path):
+        yield
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    """Written whole or not at all, so another process never reads half a file."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def tile_name(lat_i: int, lon_i: int) -> str:
+    return f"{'N' if lat_i >= 0 else 'S'}{abs(lat_i):02d}{'E' if lon_i >= 0 else 'W'}{abs(lon_i):03d}"
+
+
+class Tiles:
+    """Elevation tiles: local folder first, then download (if allowed); absent tile = open sea (0 m).
+
+    With layered_dir, merged bare-earth tiles (dem_layers.py, float32 .npy on the same grid) are used
+    wherever they exist; `builder` (optional) is called to make a missing one. Without them, or if
+    building fails, the skadi tiles are used as before.
+    """
+
+    fine = None                                            # dem_layers.FineTiles for the near range, if set
+
+    def __init__(self, folder: Path, url_template: str | None = SKADI, max_in_memory: int = 12,
+                 user_agent: str = "zmanim-sky-server/0.1", layered_dir: Path | None = None,
+                 builder=None):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.url = url_template
+        self.ua = user_agent
+        self.cache: OrderedDict = OrderedDict()
+        self.max = max_in_memory
+        self.lock = threading.Lock()
+        self.loading: dict[str, threading.Lock] = {}      # tile name -> held while it is loaded (see tile)
+        self.unpack = True                                 # keep a gunzipped .npy beside each .hgt.gz (see _load)
+        self.disk_low = lambda: False                      # serve.py: common.DiskFloor.low (no .npy then)
+        self.sea_tiles: set[str] = set()
+        self.layered_dir = Path(layered_dir) if layered_dir else None
+        self.builder = builder
+        self.layered_used = 0                              # tiles served from merged data (for logs / tests)
+
+    def _load_layered(self, lat_i: int, lon_i: int):
+        """Merged tile (memory-mapped) or None to fall back to skadi."""
+        if self.layered_dir is None:
+            return None
+        f = self.layered_dir / f"{tile_name(lat_i, lon_i)}.npy"
+        built = f.exists() or f.with_suffix(".sea").exists() or f.with_suffix(".plain").exists()
+        if built and self.builder is not None and f.with_suffix(".provisional").exists():
+            try:                                           # built without an unreachable source: the builder
+                return self.builder.build(lat_i, lon_i)    # retries it once its hour is up
+            except Exception as e:
+                log.warning("could not rebuild provisional tile %s (%s)", tile_name(lat_i, lon_i), e)
+        if f.exists():
+            return load_npy(f)
+        if built:                                          # all sea, or no source has data: the skadi tile
+            return None
+        if self.builder is not None:
+            try:
+                return self.builder.build(lat_i, lon_i)
+            except Exception as e:                         # never fail a request over the better data
+                log.warning("could not build merged tile %s (%s); using skadi", tile_name(lat_i, lon_i), e)
+        return None
+
+    def _load(self, name: str):
+        unpacked = self.folder / f"{name}.npy"
+        if unpacked.exists():
+            try:
+                return load_npy(unpacked)
+            except (OSError, ValueError) as e:             # cut short: unpacked again below
+                log.warning("unreadable %s (%s); unpacking it again", unpacked.name, e)
+        for p in (self.folder / f"{name}.hgt", self.folder / f"{name}.hgt.gz"):
+            if p.exists():
+                raw = gzip.open(p).read() if p.suffix == ".gz" else p.read_bytes()
+                a = np.frombuffer(raw, dtype=">i2")
+                n = int(round(math.sqrt(a.size)))
+                a = a.reshape(n, n).astype(np.int16)
+                a = np.where(a == -32768, 0, a).astype(np.int16)
+                if self.unpack and p.suffix == ".gz" and not self.disk_low():
+                    # gunzipped once: later loads (in any worker) map the .npy, and the page cache is shared
+                    try:
+                        tmp = unpacked.with_name(f"{unpacked.stem}.{os.getpid()}.{threading.get_ident()}.tmp.npy")
+                        np.save(tmp, a)
+                        os.replace(tmp, unpacked)
+                    except OSError as e:
+                        log.warning("could not keep %s unpacked (%s)", name, e)
+                return a
+        if (self.folder / f"{name}.sea").exists():
+            return None
+        if not self.url:
+            raise FileNotFoundError(f"elevation tile {name} is not in {self.folder} (downloads disabled)")
+        with file_lock(self.folder / ".locks" / name):
+            if any((self.folder / f"{name}{x}").exists() for x in (".hgt", ".hgt.gz", ".sea")):
+                return self._load(name)           # another process fetched it while this one waited
+            return self._download(name)
+
+    def _download(self, name: str):
+        url = self.url.format(ns=name[:3], name=name)
+        t0 = time.monotonic()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": self.ua})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = r.read()
+        except urllib.error.HTTPError as e:
+            body = e.read(2000) or b""
+            # S3 answers a missing object (no tile = open sea) with 403/404 and an XML <Error>; anything
+            # else (a proxy, a firewall) is a real failure and must not be taken for sea
+            if e.code in (403, 404) and b"<Error>" in body:
+                (self.folder / f"{name}.sea").write_text("")
+                return None
+            raise RuntimeError(f"could not download elevation tile {name} from {url}: HTTP {e.code}") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"could not download elevation tile {name} from {url}: {e.reason}") from e
+        write_atomic(self.folder / f"{name}.hgt.gz", data)
+        log.info("downloaded elevation tile %s (%.1f MB)", name, len(data) / 1e6)
+        report_timing("skadi", time.monotonic() - t0)
+        return self._load(name)
+
+    def tile(self, lat_i: int, lon_i: int):
+        """The tile's heights (None: open sea). The shared lock only guards the cache: a tile being loaded, built or
+        downloaded (up to minutes) holds a lock of its own, so readers of tiles already in memory never wait."""
+        name = tile_name(lat_i, lon_i)
+        with self.lock:
+            if name in self.cache:
+                self.cache.move_to_end(name)
+                return self.cache[name]
+            loading = self.loading.setdefault(name, threading.Lock())
+        with loading:
+            with self.lock:
+                if name in self.cache:                     # another thread loaded it while this one waited
+                    self.cache.move_to_end(name)
+                    return self.cache[name]
+            try:
+                a = self._load_layered(lat_i, lon_i)
+                layered = a is not None
+                if not layered:
+                    a = self._load(name)
+            except BaseException:
+                with self.lock:
+                    self.loading.pop(name, None)
+                raise
+            with self.lock:                                # cached before its lock goes: no second load
+                if layered:
+                    self.layered_used += 1
+                if a is None:
+                    self.sea_tiles.add(name)
+                self.cache[name] = a
+                if len(self.cache) > self.max:
+                    self.cache.popitem(last=False)
+                self.loading.pop(name, None)
+            return a
+
+    def heights(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+        """Bilinear heights (m) for arrays of coordinates; 0 over open sea."""
+        lat = np.asarray(lat, dtype=np.float64)
+        lon = (np.asarray(lon, dtype=np.float64) + 180) % 360 - 180
+        out = np.zeros(lat.shape, dtype=np.float64)
+        li, lj = np.floor(lat).astype(int), np.floor(lon).astype(int)
+        keys = li * 1000 + lj
+        for key in np.unique(keys):
+            m = keys == key
+            ti, tj = int(li[m].flat[0]), int(lj[m].flat[0])
+            a = self.tile(ti, tj)
+            if a is None:
+                continue
+            n = a.shape[0]
+            r = (ti + 1 - lat[m]) * (n - 1)
+            c = (lon[m] - tj) * (n - 1)
+            i = np.clip(r.astype(int), 0, n - 2)
+            j = np.clip(c.astype(int), 0, n - 2)
+            fy, fx = r - i, c - j
+            out[m] = (a[i, j] * (1 - fy) * (1 - fx) + a[i, j + 1] * (1 - fy) * fx
+                      + a[i + 1, j] * fy * (1 - fx) + a[i + 1, j + 1] * fy * fx)
+        return out
+
+    def height(self, lat: float, lon: float) -> float:
+        return float(self.heights(np.array([lat]), np.array([lon]))[0])
+
+    def ground_heights(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+        """Heights where people stand: the fine data where it has them, else heights()."""
+        h = self.heights(lat, lon)
+        if self.fine is not None:
+            f = self.fine.heights(lat, lon)
+            h = np.where(np.isfinite(f), f, h)
+        return h
+
+    def ground(self, lat: float, lon: float) -> float:
+        return float(self.ground_heights(np.array([lat]), np.array([lon]))[0])
+
+
+def destinations(lat: float, lon: float, az_deg: np.ndarray, d_m: np.ndarray):
+    """Great-circle destinations for every (azimuth, distance) pair: arrays shaped (len(az), len(d))."""
+    p1, l1 = math.radians(lat), math.radians(lon)
+    a = np.radians(az_deg)[:, None]
+    d = (d_m / R_EARTH)[None, :]
+    sp2 = math.sin(p1) * np.cos(d) + math.cos(p1) * np.sin(d) * np.cos(a)
+    p2 = np.arcsin(np.clip(sp2, -1, 1))
+    l2 = l1 + np.arctan2(np.sin(a) * np.sin(d) * math.cos(p1), np.cos(d) - math.sin(p1) * sp2)
+    return np.degrees(p2), np.degrees(l2)
+
+
+def azimuth_ranges(lat: float, margin: float = 3.0):
+    """{'sunrise': (from, to), 'sunset': (from, to)} azimuths over the year at this latitude (+margin)."""
+    c = math.sin(math.radians(23.44)) / math.cos(math.radians(lat))
+    spread = 90.0 if c >= 1 else math.degrees(math.asin(c))
+    return {"sunrise": (90 - spread - margin, 90 + spread + margin),
+            "sunset": (270 - spread - margin, 270 + spread + margin)}
+
+
+# Over a high horizon the Sun is first seen (last seen) well above it, and by then it has moved along its slanted
+# path: at the winter solstice further south than its sea-level rise / set direction (north in the southern
+# hemisphere; the summer Sun moves inwards first, even in the tropics, where it comes back out past the edge
+# only 40 deg up or more). azimuth_ranges() stops 3 deg past
+# those directions, so where the terrain there is higher than the Sun stands on its way out, the visible sunrise
+# of those mornings fell outside the horizon and was lost. sun_azimuth_ranges() widens a range edge only as far
+# as that place's own terrain still hides the Sun: nothing is added where the horizon is low (most places).
+SUN_MAX_DEC_DEG = 23.44
+# terrain lower than the Sun's true altitude by this no longer hides any of its disk: its semidiameter (0.27 deg)
+# plus room for terrestrial refraction; the astronomical refraction near the horizon (0.2-0.5 deg) only lowers the
+# threshold further
+SUN_CLEAR_DEG = 0.5
+SUN_EDGE_PAD_DEG = 1.0      # past the last direction that hides it: the limb's reach (0.27 deg / cos alt) and more
+SUN_EXTEND_STEP_DEG = 0.5
+SUN_MAX_EXTEND_DEG = 45.0
+
+
+def _rise_path(lat: float, dec_deg: float, max_alt: float = 45.0) -> list[tuple[float, float]]:
+    """(azimuth, altitude) of a body of this declination from its rise up to max_alt (or culmination), deg."""
+    phi, dec = math.radians(lat), math.radians(dec_deg)
+    cos_h0 = -math.tan(phi) * math.tan(dec)
+    if not -1 < cos_h0 < 1:
+        return []
+    out, H, step = [], -math.acos(cos_h0), math.radians(0.02)
+    while H < 0:
+        sin_alt = math.sin(phi) * math.sin(dec) + math.cos(phi) * math.cos(dec) * math.cos(H)
+        alt = math.degrees(math.asin(max(-1.0, min(1.0, sin_alt))))
+        az = math.degrees(math.atan2(-math.cos(dec) * math.sin(H),
+                                     math.sin(dec) * math.cos(phi) - math.cos(dec) * math.sin(phi) * math.cos(H))) % 360
+        out.append((az, alt))
+        if alt >= max_alt:
+            break
+        H += step
+    return out
+
+
+def _outward_alt(path: list[tuple[float, float]], centre: float, sign: int, az: float):
+    """The lowest altitude at which `path` reaches azimuth `az` while moving outwards (sign +1: to larger
+    azimuths, -1: smaller) from `centre` (90 sunrise, 270 sunset); None if it never gets there."""
+    prev = None
+    for a, h in path:
+        x = sign * (a - az)
+        if prev is not None and prev[0] < 0 <= x:
+            return prev[1] + (h - prev[1]) * (-prev[0]) / (x - prev[0])
+        prev = (x, h)
+    return None
+
+
+def sun_azimuth_ranges(lat: float, horizon_deg, base: dict | None = None) -> dict:
+    """azimuth_ranges(lat), each edge widened while the terrain there hides the Sun on its way out.
+
+    horizon_deg(az: np.ndarray) -> the horizon's (geometric, standard-refraction) angle in degrees at those
+    azimuths: the point's own, or for an area the lowest of its spots (the area's earliest sunrise). Only the
+    solstice Sun, whose path leaves through an edge, matters there: every other declination crosses those
+    azimuths higher up. An edge moves out in SUN_EXTEND_STEP_DEG steps while the terrain stands within
+    SUN_CLEAR_DEG of the Sun's altitude there, and SUN_EDGE_PAD_DEG past the last such step; each round asks
+    horizon_deg once for every edge still moving."""
+    ranges = dict(base or azimuth_ranges(lat))
+    edges = []                                    # [side, index (0 lo / 1 hi), sign, path, centre, az]
+    for side, centre in (("sunrise", 90.0), ("sunset", 270.0)):
+        for dec in (SUN_MAX_DEC_DEG, -SUN_MAX_DEC_DEG):
+            path = _rise_path(lat, dec)
+            if not path:
+                continue
+            if side == "sunset":                  # the evening is the morning's mirror image
+                path = [((360 - a) % 360, h) for a, h in path]
+            a0 = path[0][0]
+            sign = 1 if a0 > centre else -1
+            idx = 1 if sign > 0 else 0
+            if not any(e[0] == side and e[1] == idx for e in edges):
+                edges.append([side, idx, sign, [path], centre, ranges[side][idx]])
+            else:
+                next(e for e in edges if e[0] == side and e[1] == idx)[3].append(path)
+    moving = [e for e in edges]
+    out = {e[0] + str(e[1]): None for e in edges}  # the last azimuth that hides the Sun, per edge
+    while moving:
+        probe, alts = [], []
+        for e in moving:
+            nxt = e[5] + e[2] * SUN_EXTEND_STEP_DEG
+            alt = [_outward_alt(p, e[4], e[2], nxt) for p in e[3]]
+            alt = [a for a in alt if a is not None]
+            if not alt or abs(nxt - ranges[e[0]][e[1]]) > SUN_MAX_EXTEND_DEG:
+                e[5] = None
+                continue
+            probe.append(e)
+            alts.append(min(alt))
+        moving = [e for e in moving if e[5] is not None]
+        if not probe:
+            break
+        hz = np.asarray(horizon_deg(np.array([e[5] + e[2] * SUN_EXTEND_STEP_DEG for e in probe])), dtype=float)
+        for e, alt, h in zip(probe, alts, hz):
+            if h < alt - SUN_CLEAR_DEG:             # the Sun clears the terrain here: it was seen before
+                moving.remove(e)
+            else:
+                e[5] += e[2] * SUN_EXTEND_STEP_DEG
+                out[e[0] + str(e[1])] = e[5]
+    for e in edges:
+        last = out[e[0] + str(e[1])]
+        if last is not None:
+            lo, hi = ranges[e[0]]
+            edge = last + e[2] * SUN_EDGE_PAD_DEG
+            ranges[e[0]] = (lo, edge) if e[1] else (edge, hi)
+    return ranges
+
+
+def angle_deg_fn(tiles: "Tiles", spots, eyes, ds, floor: float = 0.0):
+    """horizon_deg for sun_azimuth_ranges: the lowest horizon angle (deg) among `spots` at each azimuth."""
+    def f(az):
+        best = np.full(len(az), np.inf)
+        for (la, lo), h in zip(spots, eyes):
+            best = np.minimum(best, _angles(tiles, la, lo, h, np.asarray(az, float), ds, floor=floor)[0])
+        return np.degrees(best)
+    return f
+
+
+# The Moon's declination reaches the ecliptic's 23.44 deg plus the orbit's 5.145 deg inclination, plus up to
+# ~0.15 deg of perturbations (major lunar standstill: about 28.7 deg).
+MOON_MAX_DEC_DEG = 28.75
+# Over a high horizon the Moon is first seen well above it, and by then it has moved along its slanted path,
+# outwards (away from due east / west) at the southern (northern) extreme. The range covers horizons up to
+# this high; beyond it the client takes the edge's horizon as continuing.
+MOON_MAX_HORIZON_DEG = 10.0
+
+
+def _moon_drift(lat: float, max_alt: float) -> float:
+    """Largest outward azimuth change (deg) of a rising body at the extreme declinations between the
+    horizon and max_alt degrees of altitude (exact spherical astronomy, sampled)."""
+    phi = math.radians(lat)
+    worst = 0.0
+    for dec_deg in (MOON_MAX_DEC_DEG, -MOON_MAX_DEC_DEG):
+        dec = math.radians(dec_deg)
+        def az_alt(H):                                     # hour angle (rad, negative = rising) -> az, alt
+            sin_alt = math.sin(phi) * math.sin(dec) + math.cos(phi) * math.cos(dec) * math.cos(H)
+            alt = math.asin(max(-1.0, min(1.0, sin_alt)))
+            az = math.atan2(-math.cos(dec) * math.sin(H),
+                            math.sin(dec) * math.cos(phi) - math.cos(dec) * math.sin(phi) * math.cos(H))
+            return math.degrees(az) % 360, math.degrees(alt)
+        cos_h0 = -math.tan(phi) * math.tan(dec)
+        if not -1 < cos_h0 < 1:
+            continue                                       # never rises / never sets here
+        H, step = -math.acos(cos_h0), math.radians(0.05)
+        az0, _ = az_alt(H)
+        for _ in range(4000):                              # climb until max_alt (or culmination)
+            H += step
+            if H >= 0:
+                break
+            az, alt = az_alt(H)
+            out = (az - az0) if az0 > 90 else (az0 - az)   # outward = away from due east
+            worst = max(worst, out)
+            if alt >= max_alt:
+                break
+    return worst
+
+
+def moon_azimuth_ranges(lat: float, max_horizon_deg: float = MOON_MAX_HORIZON_DEG):
+    """{'moonrise': (from, to), 'moonset': (from, to)}: every rise / set direction over the 18.6-year cycle,
+    widened so a Moon first seen over a horizon up to max_horizon_deg high is still inside (the drift grows
+    with latitude, as the Moon rises at a shallower angle), plus 1 deg and the lit limb's reach."""
+    c = math.sin(math.radians(MOON_MAX_DEC_DEG)) / math.cos(math.radians(lat))
+    spread = 90.0 if c >= 1 else math.degrees(math.asin(c))
+    margin = min(_moon_drift(lat, max_horizon_deg) + 1.3, 179.0 - spread)
+    return {"moonrise": (90 - spread - margin, 90 + spread + margin),
+            "moonset": (270 - spread - margin, 270 + spread + margin)}
+
+
+def distance_steps(min_km: float, max_km: float, fine: bool = True, near_step_m: float | None = None,
+                   near_km: float = 0.0) -> np.ndarray:
+    """~One elevation cell apart nearby, growing with range (coarser for the vantage pre-screen). With
+    near_step_m, every near_step_m out to near_km (one cell of the fine near-range data) when fine."""
+    out, d = [], max(30.0, min_km * 1000)
+    grow, floor = (0.004, 15.0) if fine else (0.015, 40.0)
+    while d <= max_km * 1000:
+        out.append(d)
+        step = max(floor, d * grow)
+        if fine and near_step_m and d < near_km * 1000:
+            step = near_step_m
+        d += step
+    return np.array(out)
+
+
+def steps_for(tiles: "Tiles", min_km: float, max_km: float, fine: bool = True) -> np.ndarray:
+    f = tiles.fine
+    if f is None:
+        return distance_steps(min_km, max_km, fine)
+    return distance_steps(min_km, max_km, fine, near_step_m=f.step_m, near_km=f.max_km)
+
+
+# The AWS "skadi" tiles carry ocean depths (bathymetry) where SRTM has no land: off New York they go to
+# -85 m within the tile, -3200 m further out. The line of sight meets the water surface, not the sea
+# floor, so heights are raised to sea level. Places really below sea level (Dead Sea, Jordan valley,
+# Death Valley, Caspian) keep their heights when the observer stands in one (ground below
+# DEPRESSION_M); there the floor is the observer's own ground instead.
+DEPRESSION_M = -20.0
+
+
+def surface_floor(raw_ground: float) -> float:
+    """Lowest height the visible surface can have around an observer whose raw tile height is raw_ground."""
+    return raw_ground if raw_ground < DEPRESSION_M else 0.0
+
+
+# Ridge crests between two distance steps (algorithm 4). The steps grow with range (0.4%: 200 m at 50 km, 600 m at
+# 150 km, on 30 m data), so a narrow crest between two of them was read lower than it is: on the 1" tiles, against
+# 5 m steps, Armon HaNatziv's horizon came out 0.2' low on average and up to 1.3' (sunrise up to ~6 s early), Salt
+# Lake City's up to 4' (~21 s). Each direction is therefore re-sampled REFINE_REACH steps either side of its
+# REFINE_PEAKS highest local maxima, and of each alternate coefficient's highest point, at REFINE_SAMPLES points
+# (15 m apart at 150 km, a metre or less nearby). Two steps, not one: a crest one cell wide can stand between
+# samples that only climb (Armon HaNatziv, azimuth 103.7: 0.7' missed with one). Against 5 m steps the worst
+# direction is then 0.18' (under 1 s) at all three places checked, for about the same time as before.
+REFINE_PEAKS = 3
+REFINE_SAMPLES = 81
+REFINE_REACH = 2           # steps either side of a window's centre
+
+
+def _heights_on(tiles: Tiles, plat, plon, d, floor: float):
+    """Terrain heights at (plat, plon) for ground distances d (same shape): the fine data within its reach."""
+    H = tiles.heights(plat, plon)
+    if tiles.fine is not None:
+        near = d <= tiles.fine.max_km * 1000
+        if near.any():
+            Hf = tiles.fine.heights(plat[near], plon[near])
+            H[near] = np.where(np.isfinite(Hf), Hf, H[near])
+    return np.maximum(H, floor)
+
+
+def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: float = 0.0,
+            alternates: bool = False, refine: bool = False):
+    """For each azimuth: (best angle proxy [rad], its distance [m], its terrain height [m]). With alternates,
+    also a fourth item: for each azimuth the [(distance, height), ...] of the points that are highest under
+    the coefficients of K_ALTERNATES but are not the main one (usually none), and a fifth: the lowest terrain
+    height out to the farthest of them (floorM, see the module notes). With refine, crests between the steps
+    are found (see REFINE_PEAKS); the coarse pre-screens leave it off."""
+    best_a, best_d, best_h = np.empty(len(az)), np.empty(len(az)), np.empty(len(az))
+    alts: list[list[tuple[float, float]]] = [[] for _ in range(len(az))]
+    lows = np.empty(len(az))
+    n = len(ds)
+    for s in range(0, len(az), chunk):                   # in chunks, to keep memory small
+        a = az[s:s + chunk]
+        plat, plon = destinations(lat, lon, a, ds)
+        H = _heights_on(tiles, plat, plon, np.broadcast_to(ds, plat.shape), floor)
+        rise = (H - h_obs) / ds[None, :]
+        ang = rise - ds[None, :] / (2 * REFF)
+        rows = np.arange(len(a))
+        kcs = K_ALTERNATES if alternates else ()
+        if refine and n >= 3:
+            # the windows: around the highest local maxima under standard refraction, and each alternate's highest
+            peak = np.full(ang.shape, -np.inf)
+            inner = (ang[:, 1:-1] >= ang[:, :-2]) & (ang[:, 1:-1] >= ang[:, 2:])
+            peak[:, 1:-1] = np.where(inner, ang[:, 1:-1], -np.inf)
+            peak[:, 0], peak[:, -1] = ang[:, 0], ang[:, -1]
+            top = np.argsort(-peak, axis=1)[:, :REFINE_PEAKS]
+            centres = [top] + [np.argmax(rise - ds[None, :] * ((1 - kc) / (2 * R_EARTH)), axis=1)[:, None] for kc in kcs]
+            centres = np.concatenate(centres, axis=1)                      # (rows, windows)
+            lo, hi = ds[np.clip(centres - REFINE_REACH, 0, n - 1)], ds[np.clip(centres + REFINE_REACH, 0, n - 1)]
+            f = np.linspace(0.0, 1.0, REFINE_SAMPLES)
+            dr = (lo[:, :, None] + (hi - lo)[:, :, None] * f[None, None, :]).reshape(len(a), -1)
+            # destinations for each row's own distances
+            p1, l1 = math.radians(lat), math.radians(lon)
+            ar, dd = np.radians(a)[:, None], dr / R_EARTH
+            sp2 = math.sin(p1) * np.cos(dd) + math.cos(p1) * np.sin(dd) * np.cos(ar)
+            rlat = np.degrees(np.arcsin(np.clip(sp2, -1, 1)))
+            rlon = np.degrees(l1 + np.arctan2(np.sin(ar) * np.sin(dd) * math.cos(p1), np.cos(dd) - math.sin(p1) * sp2))
+            Hr = _heights_on(tiles, rlat, rlon, dr, floor)
+            rise_r = (Hr - h_obs) / dr
+        else:
+            dr = Hr = rise_r = None
+
+        def pick(coef_term):
+            """(angle, distance, height) of the highest point under this curvature term, coarse and refined."""
+            v = rise - ds[None, :] * coef_term
+            k = np.argmax(v, axis=1)
+            val, d, h = v[rows, k], ds[k], H[rows, k]
+            if dr is not None:
+                vr = rise_r - dr * coef_term
+                kr = np.argmax(vr, axis=1)
+                better = vr[rows, kr] > val
+                val = np.where(better, vr[rows, kr], val)
+                d = np.where(better, dr[rows, kr], d)
+                h = np.where(better, Hr[rows, kr], h)
+            return val, d, h
+
+        best_a[s:s + chunk], best_d[s:s + chunk], best_h[s:s + chunk] = pick(1 / (2 * REFF))
+        if alternates:
+            for kc in kcs:
+                _, da, ha = pick((1 - kc) / (2 * R_EARTH))
+                for r in range(len(a)):
+                    d0 = best_d[s + r]
+                    # the same crest as the main point (within two steps of it) is no alternative, nor is a point at
+                    # the floor (sea level): the calculator's sea horizon covers it
+                    if abs(da[r] - d0) <= 2 * max(15.0, 0.004 * d0) or ha[r] <= floor:
+                        continue
+                    pt = (float(da[r]), float(ha[r]))
+                    if pt not in alts[s + r]:
+                        alts[s + r].append(pt)
+            for r in range(len(a)):
+                far = max([best_d[s + r]] + [d for d, _ in alts[s + r]])
+                lows[s + r] = H[r, ds <= far].min()
+    if alternates:
+        return best_a, best_d, best_h, alts, lows
+    return best_a, best_d, best_h
+
+
+def horizon_for_point(tiles: Tiles, lat: float, lon: float, *, eye: float = 1.7, height: float | None = None,
+                      min_km: float = 1.0, max_km: float = 150.0, az_step: float = 0.1,
+                      sides=("sunrise", "sunset"), az_ranges: dict | None = None,
+                      floor: float | None = None) -> dict:
+    raw = tiles.ground(lat, lon)
+    floor = surface_floor(raw) if floor is None else floor
+    ground = max(raw, floor)
+    h_obs = height if height is not None else ground + eye
+    ds = steps_for(tiles, min_km, max_km, fine=True)
+    out = {"lat": round(lat, 6), "lon": round(lon, 6), "ground": round(ground, 1), "height": round(h_obs, 1),
+           "groundM": round(raw, 1)}
+    ranges = az_ranges or azimuth_ranges(lat)
+    for side in sides:
+        lo, hi = ranges[side]
+        az = np.arange(lo, hi + 1e-9, az_step)
+        _, dist, hgt, alts, lows = _angles(tiles, lat, lon, h_obs, az, ds, floor=floor, alternates=True, refine=True)
+        out[side] = []
+        for a, d, h, al, lo_ in zip(az, dist, hgt, alts, lows):
+            e = {"azimuthDeg": round(float(a) % 360, 2), "distanceKm": round(float(d) / 1000, 3),
+                 "heightM": round(float(h), 1), "floorM": round(float(lo_), 1)}
+            if al:
+                e["alternates"] = [[round(dd / 1000, 3), round(hh, 1)] for dd, hh in al]
+            out[side].append(e)
+    return out
+
+
+M_PER_DEG = 111194.9
+
+
+def horizon_tiles(ends: list[tuple[float, float]], max_km: float, moon: bool = False) -> set[tuple[int, int]]:
+    """The 1x1 degree tiles (lat_i, lon_i) a horizon's rays cross: from each of `ends` (the vantage points'
+    extremes, or the point itself), out to max_km over the year's sunrise and sunset directions (and the
+    Moon's, with moon) at the first end's latitude: ~9 tiles for a 150 km horizon rather than the ~15 of the
+    whole circle. Rays are sampled every 0.5 deg and 2 km."""
+    lat0 = ends[0][0]
+    ranges = list(azimuth_ranges(lat0).values()) + (list(moon_azimuth_ranges(lat0).values()) if moon else [])
+    az = np.concatenate([np.arange(lo, hi + 0.5, 0.5) for lo, hi in ranges])
+    d = np.arange(0.0, max_km * 1000 + 1, 2000.0)
+    out: set[tuple[int, int]] = set()
+    for la, lo in ends:
+        plat, plon = destinations(la, lo, az, d)
+        out |= set(zip(np.floor(plat).astype(int).ravel().tolist(),
+                       np.floor((plon + 180) % 360 - 180).astype(int).ravel().tolist()))
+    return out
+
+
+def area_ends(lat: float, lon: float, radius_km: float = 0.0, bbox=None) -> list[tuple[float, float]]:
+    """The points horizon_tiles() starts rays from for a point, a radius or a box: the centre and the extremes."""
+    if bbox is not None:
+        s, w, n, e = bbox
+        return [((s + n) / 2, (w + e) / 2), (s, w), (s, e), (n, w), (n, e)]
+    r = radius_km / M_PER_DEG * 1000
+    rx = r / max(0.05, math.cos(math.radians(lat)))
+    return [(lat, lon)] + ([(lat + r, lon), (lat - r, lon), (lat, lon + rx), (lat, lon - rx)] if r > 0 else [])
+
+
+def candidate_grid(lat: float, lon: float, *, radius_km: float = 0.0, bbox=None, grid_m: float = 100.0):
+    """Grid of candidate spots: within radius_km of (lat, lon), or inside bbox (south, west, north, east).
+    Local flat approximation; fine at neighbourhood scale."""
+    kx = M_PER_DEG * math.cos(math.radians(lat))
+    if bbox is not None:
+        s, w, n, e = bbox
+        ny, nx = int((n - s) * M_PER_DEG // grid_m), int((e - w) * kx // grid_m)
+        # centre the grid in the box so its edges are covered evenly
+        oy = ((n - s) * M_PER_DEG - ny * grid_m) / 2
+        ox = ((e - w) * kx - nx * grid_m) / 2
+        return [(s + (oy + iy * grid_m) / M_PER_DEG, w + (ox + ix * grid_m) / kx)
+                for iy in range(ny + 1) for ix in range(nx + 1)]
+    n = int(radius_km * 1000 // grid_m)
+    return [(lat + iy * grid_m / M_PER_DEG, lon + ix * grid_m / kx)
+            for iy in range(-n, n + 1) for ix in range(-n, n + 1)
+            if math.hypot(ix * grid_m, iy * grid_m) <= radius_km * 1000 + 1e-6]
+
+
+def _select(prof: np.ndarray, tol_deg: float, max_points: int):
+    """Fewest candidate spots so that every azimuth (column of prof: angle proxies [rad]) has one with the
+    lowest horizon, within tol_deg. Returns (chosen candidate indices, boolean matrix: good enough)."""
+    env = prof.min(axis=0)
+    good = prof <= env[None, :] + math.radians(tol_deg)      # within tolerance of the lowest horizon
+    # greedy set cover: fewest points so that every azimuth has a (near-)best point
+    uncovered = np.ones(prof.shape[1], dtype=bool)
+    chosen = []
+    while uncovered.any() and len(chosen) < max_points:
+        gain = (good & uncovered[None, :]).sum(axis=1)
+        p = int(np.argmax(gain))
+        if gain[p] == 0:
+            break
+        chosen.append(p)
+        uncovered &= ~good[p]
+    if uncovered.any():                                       # cap reached: exact best for the rest
+        for k in np.where(uncovered)[0]:
+            p = int(np.argmin(prof[:, k]))
+            if p not in chosen:
+                chosen.append(p)
+    return chosen, good
+
+
+def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None,
+                   grid_m: float = 100.0, eye: float = 1.7, min_km: float = 1.0, max_km: float = 150.0,
+                   max_points: int = 12, tol_deg: float = 0.003, max_candidates: int | None = None,
+                   moon: bool = False, moon_percentile: float = 90.0) -> dict:
+    """Spots within radius_km of (lat, lon), or inside bbox (south, west, north, east), whose horizon is
+    the lowest somewhere in the sunrise / sunset directions, each with its full-resolution horizon and
+    the azimuths where it wins. With max_candidates, grid_m is widened until the grid fits.
+    With moon, also the composite moon horizon at moon_percentile (see moon_horizon)."""
+    cands = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
+    while max_candidates and len(cands) > max_candidates:
+        grid_m *= math.sqrt(len(cands) / max_candidates) * 1.02
+        cands = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
+    floor = surface_floor(tiles.ground(lat, lon))
+    raw = tiles.ground_heights(np.array([c[0] for c in cands]), np.array([c[1] for c in cands])) if cands else np.array([])
+    # spots in the sea / a bay (below sea level where the area isn't a depression) can't be stood on
+    dry = raw >= floor - 3.0
+    if dry.any():
+        cands, raw = [c for c, k in zip(cands, dry) if k], raw[dry]
+    if not cands:
+        cands, raw = [(lat, lon)], np.array([tiles.ground(lat, lon)])
+    grounds = np.maximum(raw, floor)
+    ds_coarse = steps_for(tiles, min_km, max_km, fine=False)
+    # the area's earliest sunrise / latest sunset is over its lowest horizon: widen where even that hides the Sun
+    ranges = sun_azimuth_ranges(lat, angle_deg_fn(tiles, cands, grounds + eye, ds_coarse, floor))
+    winners: dict[int, dict] = {}
+    for side, (lo, hi) in ranges.items():
+        az = np.arange(lo, hi + 1e-9, 0.5)
+        prof = np.empty((len(cands), len(az)))
+        for p, (la, lo_) in enumerate(cands):
+            prof[p] = _angles(tiles, la, lo_, grounds[p] + eye, az, ds_coarse, floor=floor)[0]
+        chosen, good = _select(prof, tol_deg, max_points)
+        for p in chosen:
+            azs = [float(az[k]) for k in np.where(good[p])[0]]
+            if azs:
+                winners.setdefault(p, {"wins": {}})["wins"][side] = _ranges(azs, 0.5)
+    points = []
+    for p, w in winners.items():
+        la, lo_ = cands[p]
+        hz = horizon_for_point(tiles, la, lo_, eye=eye, min_km=min_km, max_km=max_km,
+                               sides=tuple(w["wins"]), az_ranges=ranges, floor=floor)
+        hz["wins"] = w["wins"]
+        for side, rr in w["wins"].items():                   # keep only the directions this point serves
+            keep = lambda a: any(_in_range(a, lo - 3, hi + 3) for lo, hi in rr)   # noqa: E731
+            hz[side] = [q for q in hz[side] if keep(q["azimuthDeg"])]
+        points.append(hz)
+    points.sort(key=lambda q: -sum(b - a for r in q["wins"].values() for a, b in r))
+    out = {"candidates": len(cands), "gridM": round(grid_m, 1), "points": points}
+    if moon:
+        out["moon"] = moon_horizon(tiles, lat, lon, cands, grounds + eye, floor=floor, min_km=min_km,
+                                   max_km=max_km, percentile=moon_percentile)
+    return out
+
+
+def _offsets(lat0: float, lon0: float, spots):
+    """Distance (m) and bearing (deg) of each spot from (lat0, lon0); local flat approximation."""
+    kx = M_PER_DEG * math.cos(math.radians(lat0))
+    dx = np.array([(lo - lon0) * kx for _, lo in spots])
+    dy = np.array([(la - lat0) * M_PER_DEG for la, _ in spots])
+    return np.hypot(dx, dy), np.degrees(np.arctan2(dx, dy))
+
+
+def moon_horizon(tiles: Tiles, lat0: float, lon0: float, spots, heights, *, floor: float = 0.0,
+                 min_km: float = 1.0, max_km: float = 150.0, percentile: float = 90.0,
+                 az_step: float = 0.1, coarse_step: float = 0.5) -> dict:
+    """Composite moonrise / moonset horizon of an area, seen from the reference point (lat0, lon0).
+
+    spots: [(lat, lon)], heights: eye heights above sea level. At each coarse azimuth the spots are ranked
+    by horizon height in the reference frame (their own horizon minus the tilt of their zenith towards
+    that azimuth), and the one at `percentile` ("higher": a real spot, at or above it) is taken; each fine
+    azimuth then uses the spot taken for the nearest coarse azimuth, traced at full resolution.
+
+    Entries: {azimuthDeg, distanceKm, heightM (terrain point), observerM (that spot's eye height), tiltDeg}.
+    The client's elevation for an entry is geometricElevation(observerM, heightM, distance) - tiltDeg."""
+    heights = np.asarray(heights, dtype=float)
+    dist, bearing = _offsets(lat0, lon0, spots)
+    ranges = moon_azimuth_ranges(lat0)
+    ds_coarse = steps_for(tiles, min_km, max_km, fine=False)
+    ds_fine = steps_for(tiles, min_km, max_km, fine=True)
+    out = {"lat": round(lat0, 6), "lon": round(lon0, 6), "percentile": percentile, "spots": len(spots)}
+    used = set()
+    for side, (lo, hi) in ranges.items():
+        fine = np.arange(lo, hi + 1e-9, az_step)
+        if len(spots) == 1:
+            pick = np.zeros(len(fine), dtype=int)
+        else:
+            coarse = np.arange(lo, hi + 1e-9, coarse_step)
+            prof = np.empty((len(spots), len(coarse)))
+            for k, ((la, lo_), h) in enumerate(zip(spots, heights)):
+                prof[k] = _angles(tiles, la, lo_, h, coarse, ds_coarse, floor=floor)[0]
+            # in the reference frame: a spot's zenith leans towards its bearing, so the Moon stands higher
+            # (its horizon is effectively lower) in that direction
+            tilt = (dist[:, None] / R_EARTH) * np.cos(np.radians(coarse[None, :] - bearing[:, None]))
+            eff = prof - tilt
+            target = np.percentile(eff, percentile, axis=0, method="higher")
+            chosen = np.argmin(np.abs(eff - target[None, :]), axis=0)     # the spot at the percentile
+            nearest = np.clip(np.rint((fine - lo) / coarse_step).astype(int), 0, len(coarse) - 1)
+            pick = chosen[nearest]
+        entries = [None] * len(fine)
+        for k in np.unique(pick):
+            idx = np.where(pick == k)[0]
+            la, lo_ = spots[k]
+            _, d, hgt = _angles(tiles, la, lo_, heights[k], fine[idx], ds_fine, floor=floor, refine=True)
+            t = math.degrees(dist[k] / R_EARTH) * np.cos(np.radians(fine[idx] - bearing[k]))
+            for j, a, dd, hh, tt in zip(idx, fine[idx], d, hgt, t):
+                entries[j] = {"azimuthDeg": round(float(a) % 360, 2), "distanceKm": round(float(dd) / 1000, 3),
+                              "heightM": round(float(hh), 1), "observerM": round(float(heights[k]), 1),
+                              "tiltDeg": round(float(tt), 5)}
+            used.add(int(k))
+        out[side] = entries
+    out["spotsUsed"] = len(used)
+    return out
+
+
+def _in_range(a: float, lo: float, hi: float) -> bool:
+    return ((a - lo) % 360) <= ((hi - lo) % 360)
+
+
+def _ranges(azs: list[float], step: float):
+    """Sorted azimuths -> [[from, to], ...] merged ranges, widened by one step on each side."""
+    azs = sorted(azs)
+    out = [[azs[0], azs[0]]]
+    for a in azs[1:]:
+        if a - out[-1][1] <= step * 1.5:
+            out[-1][1] = a
+        else:
+            out.append([a, a])
+    return [[round((a - step) % 360, 2), round((b + step) % 360, 2)] for a, b in out]
+
+
+def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None, *, radius_km: float = 0.0,
+                bbox=None, grid_m: float = 100.0, eye: float = 1.7, height: float | None = None,
+                min_km: float = 1.0, max_km: float = 150.0, max_candidates: int | None = None,
+                moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None) -> dict:
+    """What the API returns: the exact point, or the vantage winners within radius_km of it or inside
+    bbox (south, west, north, east; lat / lon then default to the box centre). With moon, also the
+    moonrise / moonset sides (vantage mode: the spots at moon_percentile of horizon height).
+    With base ({"settings": terrain_base.settings(...), "non_bare": fn(lat_i, lon_i) -> fraction or None,
+    "key": str, "store": folder of built surfaces, "revs": fn(tiles) -> str}), every point also gets the base level's candidates (terrain_base.annotate)."""
+    if bbox is not None:
+        s_, w, n, e = bbox
+        if not (s_ < n and w < e):
+            raise ValueError("bbox must be south,west,north,east with south < north and west < east")
+        lat = (s_ + n) / 2 if lat is None else lat
+        lon = (w + e) / 2 if lon is None else lon
+    params = {"lat": lat, "lon": lon, "radiusKm": radius_km, "bbox": list(bbox) if bbox else None,
+              "gridM": grid_m, "eyeM": eye, "heightM": height, "minKm": min_km, "maxKm": max_km}
+    if moon:                                     # only when asked, so the sun-only output is unchanged
+        params["moon"] = True
+        params["moonPercentile"] = moon_percentile
+    if radius_km <= 0 and bbox is None:
+        fl = surface_floor(tiles.ground(lat, lon))
+        h_obs = height if height is not None else max(tiles.ground(lat, lon), fl) + eye
+        r = sun_azimuth_ranges(lat, angle_deg_fn(tiles, [(lat, lon)], [h_obs],
+                                                 steps_for(tiles, min_km, max_km, fine=False), fl))
+        hz = horizon_for_point(tiles, lat, lon, eye=eye, height=height, min_km=min_km, max_km=max_km, az_ranges=r)
+        hz["wins"] = {s: [[round(a % 360, 2), round(b % 360, 2)]] for s, (a, b) in r.items()}
+        res = {"mode": "point", "points": [hz]}
+        if moon:
+            fl = surface_floor(tiles.ground(lat, lon))
+            res["moon"] = moon_horizon(tiles, lat, lon, [(lat, lon)], [hz["height"]], floor=fl,
+                                       min_km=min_km, max_km=max_km, percentile=moon_percentile)
+    else:
+        res = {"mode": "vantage", **vantage_search(tiles, lat, lon, radius_km, bbox=bbox, grid_m=grid_m, eye=eye,
+                                                   min_km=min_km, max_km=max_km, max_candidates=max_candidates,
+                                                   moon=moon, moon_percentile=moon_percentile)}
+    if base is not None:
+        add_base(tiles, lat, lon, res["points"], base)
+    res["params"] = params
+    res["seaTiles"] = sorted(tiles.sea_tiles)
+    return res
+
+
+def add_base(tiles: Tiles, lat: float, lon: float, points: list, base: dict) -> None:
+    """The base level's candidates on every point (terrain_base.py): each from its own coordinates, its own
+    override and the world-lattice surface nearest it, so a spot's answer doesn't depend on the area asked."""
+    from zemaneh_shamayim.terrain import terrain_base
+    s = base["settings"]
+    for hz in points:
+        plat, plon = hz.get("lat", lat), hz.get("lon", lon)
+        ov = terrain_base.override_for(s, plat, plon)
+        surf, reason = None, None
+        if not s.get("enabled", True):
+            reason = "disabled"
+        elif ov and ov.get("none"):
+            reason = "override: no base"
+        else:
+            try:
+                surf = terrain_base.surface_for(tiles, plat, plon, s, (ov or {}).get("width_km"),
+                                                base.get("non_bare"), base.get("key", ""),
+                                                base.get("store"), base.get("revs"))
+            except (OSError, RuntimeError, ValueError) as e:  # never fail the visible horizon over the base:
+                log.warning("no base level at %.4f,%.4f: %s", plat, plon, e)   # the site keeps its last good one
+                reason = f"terrain unavailable: {e}"
+        terrain_base.annotate(hz, surf, s, none_reason=reason)
+        if ov:
+            hz["base"]["override"] = ov

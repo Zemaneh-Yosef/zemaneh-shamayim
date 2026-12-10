@@ -18,9 +18,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-import fetch_gfs  # noqa: E402
-import serve  # noqa: E402
-from common import Cycle, load_config  # noqa: E402
+from zemaneh_shamayim.weather import fetch_gfs  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.common import Cycle, load_config  # noqa: E402
 from make_synthetic import write  # noqa: E402
 
 REGION = {"name": "nyc", "north": 43.0, "south": 38.0, "west": -78.0, "east": -68.0}
@@ -40,7 +40,7 @@ def run(tmp: Path, json_out: Path | None):
     cycle = Cycle(c - timedelta(hours=c.hour % 6 + 6))
     src = tmp / "src"
     full = load_config(str(cfg_path))
-    from common import forecast_hours
+    from zemaneh_shamayim.common import forecast_hours
     for h in forecast_hours(full):
         write(src / REGION["name"] / fetch_gfs.grib_file_name(cycle, h), REGION,
               t2m_land=283.15, t2m_sea=285.15, skin_sea=289.15, coast_lon=COAST, near_inversion_k=3.0)

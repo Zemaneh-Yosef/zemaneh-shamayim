@@ -11,7 +11,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from climatology import NEAR_LEVEL_GAP_M, build_profile  # noqa: E402
+from zemaneh_shamayim.weather.climatology import NEAR_LEVEL_GAP_M, build_profile  # noqa: E402
 
 
 def check(cond, msg):

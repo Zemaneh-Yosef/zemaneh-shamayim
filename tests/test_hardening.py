@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE.parent))
 
 import numpy as np  # noqa: E402
 
-import serve  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
 
 
 def check(cond, what):
@@ -52,8 +52,8 @@ check(c.get("c") is None, "entries expire")
 check(serve.TTLCache(0).put("x", 1) is None and serve.TTLCache(0).get("x") is None, "size 0 keeps nothing")
 
 print("3. atlas checksum")
-import light_pollution  # noqa: E402
-from atlas_manifest import ATLAS_BLOBS, ATLAS_COMMIT  # noqa: E402
+from zemaneh_shamayim.light import light_pollution  # noqa: E402
+from zemaneh_shamayim.light.atlas_manifest import ATLAS_BLOBS, ATLAS_COMMIT  # noqa: E402
 url = f"https://raw.githubusercontent.com/astertaylor/halakhic_calc/{ATLAS_COMMIT}/data/lp_0_0.tif"
 try:
     light_pollution.verify_atlas_tile(url, b"not the atlas")
@@ -74,14 +74,14 @@ check(True, "your own copies (another URL) are not checked")
 check(len(ATLAS_BLOBS) == 55, "the manifest lists all 55 tiles")
 
 print("4. Earthdata token")
-import build_sky_change  # noqa: E402
+from zemaneh_shamayim.light import build_sky_change  # noqa: E402
 check(build_sky_change.nasa_url("https://ladsweb.modaps.eosdis.nasa.gov/archive/x.h5"), "LAADS gets the token")
 check(not build_sky_change.nasa_url("https://evil.example/x.h5"), "another host does not")
 check(not build_sky_change.nasa_url("https://eosdis.nasa.gov.evil.example/x.h5"), "a look-alike host does not")
 check(not build_sky_change.nasa_url("http://ladsweb.modaps.eosdis.nasa.gov/x.h5"), "plain http does not")
 
 print("5. config.json permissions")
-import suggest_region  # noqa: E402
+from zemaneh_shamayim.weather import suggest_region  # noqa: E402
 with tempfile.TemporaryDirectory() as d:
     p = Path(d) / "config.json"
     p.write_text("{}")
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory() as d:
         check(p.stat().st_mode & 0o077 == 0, "owner-only after a save")
 
 print("6. terrain tiles")
-import terrain  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
 with tempfile.TemporaryDirectory() as d:
     folder = Path(d)
     a = (np.arange(121 * 121, dtype=">i2") % 500).reshape(121, 121)
@@ -131,7 +131,7 @@ with tempfile.TemporaryDirectory() as d:
     check("N33E035" in t4.sea_tiles and not t4.loading, "the slow one is cached when done")
 
 print("7. PNG decoder fallback")
-import cesium_terrain  # noqa: E402
+from zemaneh_shamayim.terrain import cesium_terrain  # noqa: E402
 
 
 def png(img):

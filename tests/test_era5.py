@@ -16,8 +16,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import era5_profiles  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.validation import era5_profiles  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 
 LAT, LON = 31.7486, 35.2374
 LEVELS = era5_profiles.LEVELS

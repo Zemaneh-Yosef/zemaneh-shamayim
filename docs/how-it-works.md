@@ -254,9 +254,9 @@ layers, fine terrain and plain tiles, read only; `--config PATH`, or `--layers D
 not readable; `--srtm` for raw SRTM tiles downloaded into `./tiles` unless `--no-download`):
 
 ```sh
-venv/bin/python make_horizon.py 31.748553 35.237436 --height 754.9 --out armon-hanatziv.json
-venv/bin/python make_horizon.py 40.6092 -73.9683 --radius-km 0.8 --out brooklyn-vantage.json
-venv/bin/python make_horizon.py --bbox 40.60,-73.98,40.62,-73.955 --out midwood.json
+venv/bin/python -m zemaneh_shamayim.terrain.make_horizon 31.748553 35.237436 --height 754.9 --out armon-hanatziv.json
+venv/bin/python -m zemaneh_shamayim.terrain.make_horizon 40.6092 -73.9683 --radius-km 0.8 --out brooklyn-vantage.json
+venv/bin/python -m zemaneh_shamayim.terrain.make_horizon --bbox 40.60,-73.98,40.62,-73.955 --out midwood.json
 ```
 
 ### Moonrise / moonset (`moon=1`)
@@ -514,9 +514,9 @@ every unit, no list of places:
 
 ```sh
 sudo -u zmanim-sky venv/bin/pip install pyshp osmium               # Census shapefiles; the OpenStreetMap extract
-sudo -u zmanim-sky venv/bin/python build_areas.py                   # the world; a few GB of downloads, cached in
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.areas.build_areas                   # the world; a few GB of downloads, cached in
                                                                     # <data_dir>/area-sources (delete a file to refresh it)
-sudo -u zmanim-sky venv/bin/python build_areas.py --only USA --only ISR    # rebuild just these (ISO 3166 alpha-3
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.areas.build_areas --only USA --only ISR    # rebuild just these (ISO 3166 alpha-3
                                                                     # codes); the other countries' areas are kept
 ```
 
@@ -579,8 +579,8 @@ is how long a tile's download and conversion took on this server (kept in
 on the same pixel, by comparing `pixel` rather than copying the atlas's grid constants.
 
 ```sh
-venv/bin/python light_pollution.py 31.7767 35.2345
-venv/bin/python light_pollution.py --bbox 40.60,-73.98,40.62,-73.955
+venv/bin/python -m zemaneh_shamayim.light.light_pollution 31.7767 35.2345
+venv/bin/python -m zemaneh_shamayim.light.light_pollution --bbox 40.60,-73.98,40.62,-73.955
 curl 'http://127.0.0.1:8787/v1/light-pollution?lat=40.609283058016736&lon=-73.96828881865329&area=auto'
 ```
 
@@ -601,7 +601,7 @@ from 2011 to 2022 (10.4% in North America, 6.5% in Europe), against ~2% seen fro
    (`measurements.globe_at_night_file`, default `<data_dir>/sky-measurements-gan.json`), built once a year by
 
    ```sh
-   sudo -u zmanim-sky venv/bin/python build_sky_measurements.py [--since 2020]
+   sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.light.build_sky_measurements [--since 2020]
    ```
 
    which keeps the readings taken on a clear night with the Sun 18 degrees down and the Moon below the
@@ -616,7 +616,7 @@ from 2011 to 2022 (10.4% in North America, 6.5% in Europe), against ~2% seen fro
    `"extrapolated": true` more than a year past the data). Built once a year:
 
    ```sh
-   sudo -u zmanim-sky EARTHDATA_TOKEN=... venv/bin/python build_sky_change.py [--year 2025]
+   sudo -u zmanim-sky EARTHDATA_TOKEN=... venv/bin/python -m zemaneh_shamayim.light.build_sky_change [--year 2025]
    ```
 
    NASA's archive (LAADS DAAC, ~50 GB a year, read one 10° file at a time and not kept) needs a free
@@ -735,7 +735,7 @@ station. The answer gives the factor, its standard error (`sdLog`), each station
 variogram. A region added later gets its stations on the next run.
 
 ```sh
-sudo -u zmanim-sky venv/bin/python haze_calibration.py
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.weather.haze_calibration
 ```
 
 No key. Each station's CAMS series is one Open-Meteo request that counts as ~25 calls per year of data, so with
@@ -786,8 +786,8 @@ place's ahead of time, with `deploy/prebuild.sh --3d` (all the listed places) or
 
 ```sh
 cd /opt/zmanim-sky-server
-sudo -u zmanim-sky venv/bin/python cesium_terrain.py build --around 34.09 -118.40 --radius-km 20 --count   # how many
-sudo -u zmanim-sky venv/bin/python cesium_terrain.py build --around 34.09 -118.40 --radius-km 20
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.cesium_terrain build --around 34.09 -118.40 --radius-km 20 --count   # how many
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.cesium_terrain build --around 34.09 -118.40 --radius-km 20
 ```
 
 It makes the tiles a view from anywhere within `--radius-km` asks for: each level as near as Cesium asks for it

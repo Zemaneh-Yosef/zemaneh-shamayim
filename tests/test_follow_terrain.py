@@ -15,9 +15,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import serve  # noqa: E402
-import terrain  # noqa: E402
-from climatology import G0, R_DRY, build_profile, follow_terrain, real_ground  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
+from zemaneh_shamayim.weather.climatology import G0, R_DRY, build_profile, follow_terrain, real_ground  # noqa: E402
 
 FOLLOW = {"enabled": True, "max_km": 150.0, "full_m": 500.0, "fade_m": 2000.0, "ground_radius_m": 1000.0}
 

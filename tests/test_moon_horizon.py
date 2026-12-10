@@ -20,8 +20,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import serve  # noqa: E402
-import terrain  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
 
 LAT, LON = 31.778, 35.235
 

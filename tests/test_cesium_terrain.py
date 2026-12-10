@@ -25,10 +25,10 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import cesium_terrain as ct  # noqa: E402
-import serve  # noqa: E402
-import terrain_tiles as tt  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.terrain import cesium_terrain as ct  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.terrain import terrain_tiles as tt  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 
 
 def check(cond, msg):

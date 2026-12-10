@@ -19,9 +19,9 @@ from urllib.parse import parse_qs, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import haze_calibration as hc  # noqa: E402
-import serve  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.weather import haze_calibration as hc  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 
 TODAY = date(2026, 10, 8)
 # name, lat, lon, true AOD (550 nm), CAMS bias (CAMS = true / ratio), days with data

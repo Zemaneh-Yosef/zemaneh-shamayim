@@ -29,13 +29,27 @@ import numpy as np  # noqa: E402
 import rasterio  # noqa: E402
 from rasterio.transform import Affine  # noqa: E402
 
-import areas  # noqa: E402
-import light_pollution as lpm  # noqa: E402
-import serve  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.areas import areas  # noqa: E402
+from zemaneh_shamayim.light import light_pollution as lpm  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 
 T = lpm.TILE
 TILES = [(1, 6), (1, 7)]                              # (tile row, tile col)
+OPENED: list = []                                     # every LightPollution made here (see close_all)
+
+
+def light_pollution(cfg: dict) -> lpm.LightPollution:
+    """A LightPollution that close_all() will close."""
+    lp = lpm.LightPollution(cfg)
+    OPENED.append(lp)
+    return lp
+
+
+def close_all() -> None:
+    """Closes the atlas tiles every LightPollution here keeps open: Windows can't delete a file that is open."""
+    while OPENED:
+        OPENED.pop().close()
 
 
 def write_tile(path: Path, tr: int, tc: int, compress: str, shift_px: float = 0.0, realistic: bool = False):
@@ -62,7 +76,7 @@ def decode(v: float):
 
 def check_pixels(tmp: Path):
     """Indices match rasterio's own georeferenced index; reads cross the tile edge correctly."""
-    lp = lpm.LightPollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "orig"), "url": ""}})
+    lp = light_pollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "orig"), "url": ""}})
     rng = np.random.default_rng(1)
     with rasterio.open(tmp / "orig" / "lp_4096_24576.tif") as ds:
         for _ in range(300):
@@ -87,7 +101,7 @@ def check_pixels(tmp: Path):
 
 def check_area(tmp: Path):
     """Polygon mask = areas.area_contains per pixel centre; stats are percentiles of those pixels."""
-    lp = lpm.LightPollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "orig"), "url": ""}})
+    lp = light_pollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "orig"), "url": ""}})
     outer = [35.10, 31.70, 35.30, 31.72, 35.25, 31.86, 35.12, 31.80]            # flat lon, lat
     hole = [35.18, 31.76, 35.22, 31.76, 35.22, 31.79, 35.18, 31.79]
     polys = [[outer, hole]]
@@ -129,18 +143,18 @@ def check_files(tmp: Path):
     url = f"http://127.0.0.1:{srv.server_address[1]}/lp_{{row}}_{{col}}.tif"
     cfg = {"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "lerc"), "file": "lp_{row}_{col}_lerc.tif",
                                                      "url": url}}
-    lp = lpm.LightPollution(cfg)
+    lp = light_pollution(cfg)
     v1 = lp.point(31.7767, 35.2345)                     # tile (1, 6): a LERC copy is there
     assert not hits and v1["coverage"]
     v2 = lp.point(31.7767, 60.0)                        # tile (1, 7): not in the LERC folder -> download
     assert len(hits) == 1 and (tmp / "lerc" / "lp_4096_28672.tif").exists(), hits
-    lp2 = lpm.LightPollution(cfg)                       # a new process finds the downloaded original
+    lp2 = light_pollution(cfg)                          # a new process finds the downloaded original
     assert lp2.point(31.7767, 60.0) == v2 and len(hits) == 1
     with rasterio.open(tmp / "orig" / "lp_4096_24576.tif") as a, rasterio.open(tmp / "lerc" / "lp_4096_24576_lerc.tif") as b:
         assert np.array_equal(a.read(1), b.read(1))     # lossless LERC: same values
     check_convert(tmp, url, hits)
     # a missing tile with downloads off
-    off = lpm.LightPollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "orig"), "url": ""}})
+    off = light_pollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "orig"), "url": ""}})
     try:
         off.point(0.0, 0.0)
         raise AssertionError("expected FileNotFoundError")
@@ -155,7 +169,7 @@ def check_files(tmp: Path):
     # a file that is not on the atlas grid
     (tmp / "bad").mkdir()
     write_tile(tmp / "bad" / "lp_4096_24576.tif", 1, 6, "ZSTD", shift_px=3)
-    bad = lpm.LightPollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "bad"), "url": ""}})
+    bad = light_pollution({"data_dir": str(tmp), "light_pollution": {"dir": str(tmp / "bad"), "url": ""}})
     try:
         bad.point(31.7767, 35.2345)
         raise AssertionError("expected RuntimeError")
@@ -175,17 +189,17 @@ def check_convert(tmp: Path, url: str, hits: list):
     opts = {"compress": "LERC_ZSTD", "max_z_error": 0.01}
     cfg = {"data_dir": str(tmp), "light_pollution": {"dir": str(conv), "file": "lp_{row}_{col}_lerc.tif",
                                                      "url": url, "convert": opts}}
-    lp = lpm.LightPollution(cfg)
+    lp = light_pollution(cfg)
     n = len(hits)
     with rasterio.open(tmp / "remote" / "lp_8192_0.tif") as s:
-        truth = s.read(1)
+        truth, grid = s.read(1), s.transform
         want = float(truth[tuple(s.index(-160.0, 0.0))])
     v = lp.point(0.0, -160.0)                           # tile (2, 0): downloaded, then converted
     assert len(hits) == n + 1, hits
     assert abs(v["atlasMcdM2"] - want) <= 0.01 + 1e-4, (v, want)
     assert sorted(f.name for f in conv.iterdir()) == ["lp_8192_0_lerc.tif"], list(conv.iterdir())
     with rasterio.open(conv / "lp_8192_0_lerc.tif") as c:
-        assert c.profile["compress"] == "lerc_zstd" and c.transform == rasterio.open(tmp / "remote" / "lp_8192_0.tif").transform
+        assert c.profile["compress"] == "lerc_zstd" and c.transform == grid
         err = np.abs(c.read(1).astype(np.float64) - truth).max()
         assert 0 < err <= 0.01 + 1e-5, err            # really lossy, and within the bound (+ float32 rounding)
     assert (conv / "lp_8192_0_lerc.tif").stat().st_size < (tmp / "remote" / "lp_8192_0.tif").stat().st_size / 2
@@ -196,7 +210,7 @@ def check_convert(tmp: Path, url: str, hits: list):
     assert len(hits) == n + 1 and not (conv / "lp_4096_28672.tif").exists()
     assert (conv / "lp_4096_28672_lerc.tif").exists()
     # a conversion that fails leaves nothing half-written (and is retried next time)
-    bad = lpm.LightPollution({"data_dir": str(tmp), "light_pollution": {
+    bad = light_pollution({"data_dir": str(tmp), "light_pollution": {
         "dir": str(tmp / "conv-bad"), "file": "lp_{row}_{col}_lerc.tif", "url": url,
         "convert": {**opts, "blockxsize": 100}}})          # GeoTIFF blocks must be multiples of 16
     try:
@@ -221,9 +235,9 @@ def check_correction(tmp: Path):
     base = {"data_dir": str(tmp), "light_pollution": {
         "dir": str(tmp / "remote"), "file": "lp_{row}_{col}.tif", "url": "",
         "measurements": {"file": str(mfile), "radius_km": 5}}}
-    lp = lpm.LightPollution(base)
+    lp = light_pollution(base)
     a0 = lp.point(0.0, -160.0)["atlasMcdM2"]
-    one = lpm.LightPollution({**base, "light_pollution": {**base["light_pollution"], "sky_average_factor": 1.0}})
+    one = light_pollution({**base, "light_pollution": {**base["light_pollution"], "sky_average_factor": 1.0}})
     r1 = one.estimate(0.0, -160.0, year=2026)
     assert r1["blpCdM2"] == r1["artificialCdM2"]                         # configurable
     r = lp.estimate(0.0, -160.0, year=2026)                               # no file yet: the trend
@@ -285,7 +299,7 @@ def check_server(tmp: Path):
     cfg = load_config(str(cfg_path))
     serve.Handler.store = serve.Store(cfg)
     serve.Handler.horizons = None
-    serve.Handler.lightpol = lpm.LightPollution(cfg)
+    serve.Handler.lightpol = light_pollution(cfg)
     serve.Handler.areas = areas.AreaIndex(tmp / "areas.sqlite")
     srv = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -371,7 +385,7 @@ def check_background(tmp: Path):
     cfg = load_config(str(cfg_path))
     serve.Handler.store = serve.Store(cfg)
     serve.Handler.horizons = None
-    lp = lpm.LightPollution(cfg)
+    lp = light_pollution(cfg)
     lp.background = True
     assert lp.tile_s == lpm.TILE_S
     serve.Handler.lightpol = lp
@@ -404,7 +418,7 @@ def check_background(tmp: Path):
     code, h, body = call(u)
     assert code == 200 and json.loads(body)["coverage"], (code, body)
     assert (tmp / "bgdata" / "light-pollution-timing.json").exists()
-    assert 0.5 < lpm.LightPollution(cfg).tile_s < 30, "the download's time is the next estimate"
+    assert 0.5 < light_pollution(cfg).tile_s < 30, "the download's time is the next estimate"
     etag = h["ETag"]
     assert etag and h["Vary"] == "Accept-Encoding", dict(h)
     code, h2, body = call(u, {"If-None-Match": etag})
@@ -432,27 +446,33 @@ def check_background(tmp: Path):
     print("background downloads ok")
 
 
+def run_checks(tmp: Path):
+    for sub in ("orig", "lerc", "remote"):
+        (tmp / sub).mkdir()
+    write_tile(tmp / "orig" / "lp_4096_24576.tif", *TILES[0], "ZSTD")
+    write_tile(tmp / "lerc" / "lp_4096_24576_lerc.tif", *TILES[0], "LERC_ZSTD")
+    write_tile(tmp / "remote" / "lp_4096_28672.tif", *TILES[1], "ZSTD")
+    write_tile(tmp / "remote" / "lp_8192_0.tif", 2, 0, "ZSTD", realistic=True)
+    try:
+        (tmp / "orig" / "lp_4096_28672.tif").symlink_to(tmp / "remote" / "lp_4096_28672.tif")
+    except OSError:                                     # Windows without the right to make symlinks
+        shutil.copyfile(tmp / "remote" / "lp_4096_28672.tif", tmp / "orig" / "lp_4096_28672.tif")
+    check_pixels(tmp)
+    check_area(tmp)
+    close_all()                                         # the checks above read the tile deleted here
+    (tmp / "orig" / "lp_4096_28672.tif").unlink()
+    check_files(tmp)
+    check_correction(tmp)
+    check_server(tmp)
+    check_background(tmp)
+
+
 def main():
-    # the server keeps the atlas tiles open: Windows can't delete them while this process runs
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
-        tmp = Path(d)
-        for sub in ("orig", "lerc", "remote"):
-            (tmp / sub).mkdir()
-        write_tile(tmp / "orig" / "lp_4096_24576.tif", *TILES[0], "ZSTD")
-        write_tile(tmp / "lerc" / "lp_4096_24576_lerc.tif", *TILES[0], "LERC_ZSTD")
-        write_tile(tmp / "remote" / "lp_4096_28672.tif", *TILES[1], "ZSTD")
-        write_tile(tmp / "remote" / "lp_8192_0.tif", 2, 0, "ZSTD", realistic=True)
+    with tempfile.TemporaryDirectory() as d:
         try:
-            (tmp / "orig" / "lp_4096_28672.tif").symlink_to(tmp / "remote" / "lp_4096_28672.tif")
-        except OSError:                                     # Windows without the right to make symlinks
-            shutil.copyfile(tmp / "remote" / "lp_4096_28672.tif", tmp / "orig" / "lp_4096_28672.tif")
-        check_pixels(tmp)
-        check_area(tmp)
-        (tmp / "orig" / "lp_4096_28672.tif").unlink()
-        check_files(tmp)
-        check_correction(tmp)
-        check_server(tmp)
-        check_background(tmp)
+            run_checks(Path(d))
+        finally:
+            close_all()
     print("all light-pollution tests passed")
 
 

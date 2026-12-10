@@ -22,8 +22,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import dem_layers  # noqa: E402
-import terrain  # noqa: E402
+from zemaneh_shamayim.terrain import dem_layers  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
 
 LAT_I, LON_I = 31, 35
 BORDER_LON = 35.5
@@ -195,7 +195,7 @@ def main():
         # revisions: a forced rebuild with the same heights keeps the tile's revision, one with different
         # heights (a source's file added or removed) raises it, and with it the version of horizons reaching it
         from types import SimpleNamespace
-        import serve
+        from zemaneh_shamayim.server import serve
         out = dem_layers.layers_dir(cfg)
         check(dem_layers.tile_rev(out, LAT_I, LON_I) == 0, "first build: revision 0")
         builder.build(LAT_I, LON_I, force=True)

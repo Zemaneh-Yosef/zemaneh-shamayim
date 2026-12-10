@@ -21,11 +21,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-import build_prior  # noqa: E402
-import fetch_gfs  # noqa: E402
-import serve  # noqa: E402
-from climatology import ClimGrid, clim_dir, month_weights  # noqa: E402
-from common import Cycle, forecast_hours, load_config  # noqa: E402
+from zemaneh_shamayim.weather import build_prior  # noqa: E402
+from zemaneh_shamayim.weather import fetch_gfs  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.weather.climatology import ClimGrid, clim_dir, month_weights  # noqa: E402
+from zemaneh_shamayim.common import Cycle, forecast_hours, load_config  # noqa: E402
 from make_synthetic import write as write_grib  # noqa: E402
 from make_synthetic_ncep import make as make_ncep, near_surface  # noqa: E402
 

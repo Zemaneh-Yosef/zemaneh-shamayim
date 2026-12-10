@@ -33,7 +33,7 @@ SystemCallErrorNumber=EPERM
 LimitNOFILE=65536
 MemoryMax=75%
 TasksMax=512
-ExecStart=/opt/zmanim-sky-server/venv/bin/python serve.py
+ExecStart=/opt/zmanim-sky-server/venv/bin/python -m zemaneh_shamayim.server.serve
 Restart=on-failure
 RestartSec=5
 

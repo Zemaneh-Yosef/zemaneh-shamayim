@@ -27,10 +27,10 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import areas  # noqa: E402
-import prebuild  # noqa: E402
-import serve  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.areas import areas  # noqa: E402
+from zemaneh_shamayim.server import prebuild  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 
 
 def check(cond, msg):
@@ -169,9 +169,9 @@ def dry_run_part(tmp: Path):
         logging.getLogger("prebuild").removeHandler(h)
     out = buf.getvalue()
     check(rc == 0, "it succeeds")
-    check("terrain_base.py" in out and "--bbox 29.4,34.2,33.4,35.95" in out, "the regions' base surfaces (Israel)")
+    check("-m zemaneh_shamayim.terrain.terrain_base " in out and "--bbox 29.4,34.2,33.4,35.95" in out, "the regions' base surfaces (Israel)")
     check("the listed places' areas:" in out and "asked for before" in out, "the horizons: the cache's and the list's")
-    check("build-fine" not in out and "cesium_terrain.py" not in out, "no fine terrain or 3D unless asked for")
+    check("build-fine" not in out and "cesium_terrain" not in out, "no fine terrain or 3D unless asked for")
     check(not (tmp / "data" / "base-surfaces").exists(), "nothing built")
 
 

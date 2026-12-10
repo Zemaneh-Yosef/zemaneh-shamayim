@@ -26,10 +26,10 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import cdn  # noqa: E402
-import serve  # noqa: E402
-import terrain  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.server import cdn  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.terrain import terrain  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 
 
 def check(cond, msg):
@@ -149,7 +149,7 @@ def state_part(tmp: Path):
     check(cdn.terrain_state(H) != s0, "a tile's new revision changes the terrain state")
 
     # and the base level's settings (their candidates are in every horizon)
-    import terrain_base
+    from zemaneh_shamayim.terrain import terrain_base
     H.base = terrain_base.settings({})
     s1 = cdn.terrain_state(H)
     check(s1 != cdn.terrain_state(type("H2", (), {"dem": H.dem, "fine": None, "layers_out": H.layers_out})),

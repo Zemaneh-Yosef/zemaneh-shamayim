@@ -13,4 +13,4 @@
 # surfaces. The API must be running: the horizons are asked of it, terrain.max_parallel at a time.
 set -u
 cd "$(dirname "$0")/.."
-exec venv/bin/python prebuild.py "$@"
+exec venv/bin/python -m zemaneh_shamayim.server.prebuild "$@"

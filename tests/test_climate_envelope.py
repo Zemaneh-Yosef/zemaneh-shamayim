@@ -22,9 +22,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-import climate_envelope as ce  # noqa: E402
-import serve  # noqa: E402
-from common import load_config  # noqa: E402
+from zemaneh_shamayim.weather import climate_envelope as ce  # noqa: E402
+from zemaneh_shamayim.server import serve  # noqa: E402
+from zemaneh_shamayim.common import load_config  # noqa: E402
 from make_synthetic_ncep import LATS, LONS, make as make_ncep, near_surface  # noqa: E402
 
 

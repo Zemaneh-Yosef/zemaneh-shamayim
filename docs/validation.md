@@ -33,14 +33,14 @@ venv/bin/pip install cdsapi            # and a CDS key in ~/.cdsapirc (https://c
 L=/var/lib/zmanim-sky/dem-layers/4f4ce687ec
 F=/var/lib/zmanim-sky/dem-fine/ce251f1e25
 A="--layers $L --fine $F --tiles /var/lib/zmanim-sky/tiles --no-download"
-venv/bin/python make_horizon.py 31.74855 35.23744 --height 754.9 $A --out armon.json
-venv/bin/python make_horizon.py 31.84216 35.24649 --height 692.5 $A --out golan-horizon.json
-venv/bin/python make_horizon.py 32.08432 34.83216 --height 52 $A --out zuriel-horizon.json
+venv/bin/python -m zemaneh_shamayim.terrain.make_horizon 31.74855 35.23744 --height 754.9 $A --out armon.json
+venv/bin/python -m zemaneh_shamayim.terrain.make_horizon 31.84216 35.24649 --height 692.5 $A --out golan-horizon.json
+venv/bin/python -m zemaneh_shamayim.terrain.make_horizon 32.08432 34.83216 --height 52 $A --out zuriel-horizon.json
 # the coordinates are rounded to 5 decimals, as /v1/horizon rounds them, so the horizons equal the server's; --srtm: raw SRTM only
 # ERA5 path profiles (--cache keeps the downloaded box, so a rerun downloads nothing)
-venv/bin/python era5_profiles.py --lat 31.748553 --lon 35.237436 --dates druk.csv --event sunrise --cache era5-cache --out era5-druk.json -v
-venv/bin/python era5_profiles.py --lat 31.842162 --lon 35.246491 --dates golan.csv --event sunrise --cache era5-cache --out era5-golan.json -v
-venv/bin/python era5_profiles.py --lat 32.084319 --lon 34.832159 --dates zuriel.csv --event sunrise --cache era5-cache --out era5-zuriel.json -v
+venv/bin/python -m zemaneh_shamayim.validation.era5_profiles --lat 31.748553 --lon 35.237436 --dates druk.csv --event sunrise --cache era5-cache --out era5-druk.json -v
+venv/bin/python -m zemaneh_shamayim.validation.era5_profiles --lat 31.842162 --lon 35.246491 --dates golan.csv --event sunrise --cache era5-cache --out era5-golan.json -v
+venv/bin/python -m zemaneh_shamayim.validation.era5_profiles --lat 32.084319 --lon 34.832159 --dates zuriel.csv --event sunrise --cache era5-cache --out era5-zuriel.json -v
 # in royzmanimwebsite (Keller's times are Israel standard time all year, so --tz Etc/GMT-2):
 node _denoDebug/validateSunrise.mjs --obs druk-9396.csv --tz Etc/GMT-2 --horizon armon.json \
      --profiles era5=era5-druk.json --normals jerusalem-normals.json --csv out.csv
@@ -78,9 +78,9 @@ Yaakov 2009–13 (200), Rabbi Zuriel's in Bnei Brak 1961–92 (88); all in stand
 The spreadsheet needs `xlrd` (in requirements.txt):
 
 ```sh
-venv/bin/python observations.py "DRUK_10 yr. observations.XLS" --out druk.csv     # all of Druk's, 1985-96
-venv/bin/python observations.py Golan_20*.csv --out golan.csv
-venv/bin/python observations.py Zuriel_*.csv --out zuriel.csv
+venv/bin/python -m zemaneh_shamayim.validation.observations "DRUK_10 yr. observations.XLS" --out druk.csv     # all of Druk's, 1985-96
+venv/bin/python -m zemaneh_shamayim.validation.observations Golan_20*.csv --out golan.csv
+venv/bin/python -m zemaneh_shamayim.validation.observations Zuriel_*.csv --out zuriel.csv
 ```
 
 Places and eye heights (above sea level):
