@@ -39,6 +39,7 @@ horizon, the air the sunlight bends through, and how bright the night sky is.
 |---|---|
 | `/v1/path-profiles` | air-temperature profiles along the Sun's azimuth (NOAA GFS forecast or climatology) for ray-traced refraction, optionally with ensembles |
 | `/v1/horizon` | the terrain horizon from bare-earth elevation data, for visible sunrise / sunset (and moonrise / moonset with `moon=1`), for a point or a whole neighbourhood; with each, the land the horizon lies on without the mountains (`baseCandidates`), for the elevated sunrise's base level |
+| `/v1/base` | the base-level candidates for a person's own place and eye (`height`, metres above sea level, required), every half degree east (0–180°) and west (180–360°), without a horizon |
 | `/v1/terrain-version` | which terrain a horizon would be built from, without computing it: tells a client whether its stored horizon is current |
 | `/v1/area` | the official municipality or neighbourhood containing a point |
 | `/v1/light-pollution` | sky brightness from the World Atlas, brought forward to today, for when the stars become visible |
@@ -493,6 +494,14 @@ the day's air and turns its dip into the base. Each point says how it went in `b
 `no-bare-earth` with a `reason`, and `flagSeconds` / `flagged` where widening the removal to `check_km` (120) would
 still move the times by `flag_s` (30) seconds or more; such a place is decided by hand.
 
+`GET /v1/base?lat=..&lon=..&height=..` answers the same candidates for one place and one eye, with no horizon: a
+horizon's candidates are chosen for its vantage spot's eye (ground + `eye`), while the website measures the
+person's own height, so it asks for theirs. There is no default `height`. Its entries cover every multiple of
+`AZ_STEP` from 0° to 180° (sunrise) and 180° to 360° (sunset), because the Sun rises in the east and sets in the
+west on every date and latitude; no range taken from the season or the air, so no margin. It needs only the base
+surface (~5–10 s to build the first time near a place; a `503` with `"computing": true` until then, like
+`/v1/horizon`), and is kept 30 days in the CDN, purged with the terrain.
+
 Set in `terrain.base`:
 
 * `width_km`, `fill_km`, `check_km`, `flag_s`: as above.
@@ -708,6 +717,7 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_dem_fallback.py` (rasterio) | FABDEM read from a remote zip (a local HTTP server stands in for Bristol's), a missing file told apart from an outage, provisional tiles kept and retried after the hour (also when read through terrain.Tiles, as the server does), ALOS masked by land cover (forest falls through to the plain tiles), `.plain` markers where no source has data, and `slim` |
 | `test_fine_terrain.py` (rasterio) | near-range fine terrain on a synthetic 1/3″ source (a narrow ridge the 1″ tiles miss, the max_km cut-off, chunks and markers), per-place versions and cache keys |
 | `test_sun_range.py` | sunrise / sunset ranges widened past high horizons only as far as the terrain hides the solstice Sun (both hemispheres, the tropics, a ridge that ends), and a point's horizon and wins over them; a crest between two distance steps found by the refinement |
+| `test_base_point.py` | `/v1/base`: every half degree, the eye asked for, the same candidates a horizon entry gets at that azimuth and eye; on a server, `height` required, `503` while the surface builds, then the answer and its cache headers |
 | `test_terrain_base.py` | the base level on a stub terrain: a ridge under the observer removed, a wide plateau kept as land, a narrow river filled, candidates every half degree, the flag, an override with no base, no candidates where the land isn't bare earth, and the world lattice (the same profile from neighbouring nodes; a spot's candidates the same whatever area it was asked from) |
 | `test_terrain_alternates.py` | alternate horizon points on a stub terrain (a near ridge highest in standard refraction, a farther, higher one overtaking it in strong refraction) and `floorM` |
 | `test_moon_horizon.py` | moon horizons on analytic terrain: the Sun's output unchanged by `moon=1`, every moonrise / moonset direction of the 18.6-year cycle covered, the percentile in an area, the cache key |

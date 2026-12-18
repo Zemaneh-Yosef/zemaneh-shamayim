@@ -5,6 +5,7 @@
     GET /v1/horizon?lat=31.7486&lon=35.2374[&radius_km=0.8 | &bbox=S,W,N,E][&grid_m=100][&eye=1.7][&height=..][&min_km=1][&moon=1]
     GET /v1/horizon?lat=40.609283058016736&lon=-73.96828881865329&area=auto[&radius_km=..][&outline=1]   (the official area containing the point; area=finest: its finest unit; outline=1 adds its polygons)
     GET /v1/terrain-version?<the same query as /v1/horizon>   ({"fine": ..., "layers": ..., "algo": ...}: is a stored horizon current?)
+    GET /v1/base?lat=40.609283058016736&lon=-73.96828881865329&height=12.5   (base-level candidates for this eye, every 0.5 degrees of azimuth)
     GET /v1/area?lat=40.609283058016736&lon=-73.96828881865329[&area=finest][&outline=1]
     GET /v1/light-pollution?lat=31.7767&lon=35.2345[&area=auto | &area=finest | &bbox=S,W,N,E][&percentile=90][&year=2026]
     GET /v1/haze-calibration?lat=40.71&lon=-74.01
@@ -41,6 +42,11 @@ With moon=1 it also returns moonrise / moonset horizons (terrain.py): over the M
 directions, and in an area from the spots at terrain.moon_percentile (default 90) of horizon height,
 so the moonrise printed for the area is one nearly all of it can see. A
 point in no known area (or in one over terrain.max_area_radius_km) gets the request as given instead.
+
+/v1/base returns the base-level candidates (terrain_base.py) for a person's own place and eye, with no horizon:
+the website's elevation measures that eye from the base its own candidates choose, not a vantage point's. height
+(metres above sea level) is required: there is no default eye. Every multiple of terrain_base.AZ_STEP over 0-180
+(sunrise) and 180-360 (sunset), since the Sun rises in the east and sets in the west on every date and latitude.
 
 /v1/light-pollution returns the artificial zenith sky brightness for the star-visibility nightfall model
 (light_pollution.py): the Falchi et al. 2016 world atlas (2014 satellite data) brought to `year` (default
@@ -507,11 +513,12 @@ class LightPollutionPending(HorizonPending):
 class HorizonTiming:
     """How long each part of a first horizon takes on this server, learned from the real ones (a moving
     average, kept in <data_dir>/horizon-timing.json across restarts): a 1" tile downloaded ("skadi"), a merged
-    1" tile built ("tile"), a fine chunk built ("fine"), and the search itself ("compute": a scale on
+    1" tile built ("tile"), a fine chunk built ("fine"), a base-level surface built from tiles already here ("base",
+    for /v1/base; its default is the 5-10 s terrain_base.py measured), and the search itself ("compute": a scale on
     BASE_S + SPOT_S per spot, the measured costs of a point and of a vantage search on a modest VPS). The first
     measurement of each replaces its default (networks and CPUs differ by far more than the average's step)."""
 
-    DEFAULTS = {"skadi": 15.0, "tile": 60.0, "fine": 6.0, "compute": 1.0}
+    DEFAULTS = {"skadi": 15.0, "tile": 60.0, "fine": 6.0, "base": 10.0, "compute": 1.0}
     BASE_S, SPOT_S = 1.0, 0.04
     ALPHA = 0.3                                    # weight of the newest measurement
 
@@ -752,6 +759,87 @@ class Horizons:
 
     def base_revs(self, tiles) -> str:
         return self.st.base_revs(tiles)
+
+    def base_params(self, q: dict) -> dict:
+        """/v1/base's query: lat, lon and height, the eye's height above sea level the site computes with. The
+        height has no default: the eye is the site's to give, so no assumed height above the ground enters."""
+        def num(k):
+            if k not in q or q[k][0] == "":
+                raise ValueError(f"{k} is required")
+            v = float(q[k][0])
+            if not math.isfinite(v):
+                raise ValueError(f"{k} must be a finite number")
+            return v
+        lat, lon, height = num("lat"), num("lon"), num("height")
+        if not (-60 <= lat <= 60 and -180 <= lon <= 180):
+            raise ValueError("lat/lon outside SRTM coverage (60S..60N)")
+        return {"lat": round(lat, 5), "lon": round(lon, 5), "height": round(height, 2), "bbox": None,
+                "radius_km": 0.0, "max_km": float(self.cfg["max_km"])}
+
+    def base_point(self, q: dict) -> bytes:
+        """/v1/base's answer (terrain.base_point), gzip-compressed JSON. Once the place's base surface is built
+        (in memory or on disk) it is computed at once; the first time, the surface is built in the background
+        (its tiles fetched or built as a horizon's are) and the request is answered 503 "computing" like a first
+        horizon, after waiting answer_within_s for it."""
+        p = self.base_params(q)
+        s = self.base
+        ov = terrain_base.override_for(s, p["lat"], p["lon"])
+        width = (ov or {}).get("width_km")
+        key = self.dem or ""
+        ready = (not s.get("enabled", True) or (ov or {}).get("none")
+                 or terrain_base.surface_ready(p["lat"], p["lon"], s, width, key, self.base_store))
+        if not ready:
+            jkey = "base:" + json.dumps([a for a, _ in terrain_base.anchors_for(p["lat"], p["lon"])] + [width])
+            now = time.monotonic()
+            with self.jobs_lock:
+                job = self.jobs.get(jkey)
+                if job is not None and job["done"].is_set() and now - job["finished"] > 300:
+                    job = None
+                if job is None:
+                    self._admit("this place's base level", now)
+                    job = {"done": threading.Event(), "error": None, "finished": 0.0, "started": now}
+                    self.jobs[jkey] = job
+                    threading.Thread(target=self._build_surface, args=(jkey, job, p, width), name=f"base-{jkey}",
+                                     daemon=True).start()
+            if not self._wait(job, self.answer_within_s):
+                w = self.work(p)
+                v = self.timing.v
+                raise HorizonPending(w["tiles"] * v[w["tileKind"]] + v["base"], {**w, "spots": 0},
+                                     "the base level's land is still being built (first request for this place)")
+            if job["error"] is not None:
+                with self.jobs_lock:
+                    if self.jobs.get(jkey) is job:
+                        del self.jobs[jkey]
+                raise job["error"]
+        res = terrain.base_point(self.tiles, p["lat"], p["lon"], height=p["height"], base=self.st.base_arg())
+        layers_v = self.layers_version(p)
+        res["terrain"] = {"base": terrain_base.signature(s), **({"layers": layers_v, "sources": self.dem_sources}
+                                                                if layers_v else {})}
+        return gzip.compress(json.dumps(res, separators=(",", ":")).encode(), GZIP_LEVEL, mtime=0)
+
+    def _build_surface(self, jkey: str, job: dict, p: dict, width) -> None:
+        """Builds (and stores) the base surface /v1/base reads, in its own thread; its time is learned as "base"."""
+        try:
+            with self.slots:
+                t0 = time.monotonic()
+                own = {"terrain_s": 0.0}            # the tiles fetched or built meanwhile record their own time
+                self.timing.local.job = own
+                try:
+                    terrain_base.surface_for(self.tiles, p["lat"], p["lon"], self.base, width, self.non_bare,
+                                             self.dem or "", self.base_store, self.base_revs)
+                finally:
+                    self.timing.local.job = None
+                self.timing.record("base", max(0.0, time.monotonic() - t0 - own["terrain_s"]))
+        except Exception as e:                     # handed to the request that waits for it
+            if not isinstance(e, (KeyError, ValueError, LookupError, RuntimeError, FileNotFoundError, OSError)):
+                log.exception("base surface %s failed", jkey)
+            job["error"] = e
+        job["finished"] = time.monotonic()
+        job["done"].set()
+        if job["error"] is None:
+            with self.jobs_lock:
+                if self.jobs.get(jkey) is job:
+                    del self.jobs[jkey]
 
     def non_bare(self, lat_i: int, lon_i: int) -> float | None:
         return self.st.non_bare(lat_i, lon_i)
@@ -1480,6 +1568,7 @@ class Handler(BaseHTTPRequestHandler):
     ROUTES = {
         "/v1/horizon": "get_horizon",
         "/v1/terrain-version": "get_terrain_version",
+        "/v1/base": "get_base",
         "/v1/light-pollution": "get_light_pollution",
         "/v1/haze-calibration": "get_haze_calibration",
         "/v1/climate-envelope": "get_climate_envelope",
@@ -1560,6 +1649,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_gzip_json(body, cache_s=600 if partial else 7 * 86400, tags=("terrain", "areas"))
         body, partial = self.horizons.get_ex(q)
         return self.send_gzip_json(body, cache_s=600 if partial else 30 * 86400, tags=("terrain",))
+
+    def get_base(self, path: str, q: dict) -> None:
+        return self.send_gzip_json(self.horizons.base_point(q), cache_s=30 * 86400, tags=("terrain",))
 
     def get_terrain_version(self, path: str, q: dict) -> None:
         run, extra, cap = q, None, None

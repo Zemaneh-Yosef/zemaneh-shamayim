@@ -447,6 +447,20 @@ def surface_for(tiles, lat: float, lon: float, s: dict, width_km: float | None =
     return parts[0][0] if len(parts) == 1 else Blend(parts)
 
 
+def surface_ready(lat: float, lon: float, s: dict, width_km: float | None = None, key_extra: str = "",
+                  store: Path | None = None) -> bool:
+    """Whether surface_for would answer from memory or the store, without building: every lattice node it mixes
+    is in the in-process cache or on disk. (A stored surface whose tiles were rebuilt since is still rebuilt by
+    surface_for; that takes the same seconds as any build, so it is not told apart here.)"""
+    for anchor, _ in anchors_for(lat, lon):
+        with _LOCK:
+            if (anchor, signature(s), width_km, key_extra) in _CACHE:
+                continue
+        if store is None or not _store_path(store, anchor, s, width_km, key_extra).exists():
+            return False
+    return True
+
+
 def surface_at(tiles, anchor, s: dict, width_km: float | None = None, non_bare=None, key_extra: str = "",
                store: Path | None = None, revs_fn=None, samples: LatticeSamples | None = None) -> Surface:
     """The surface around one lattice node: cache, store, else built."""

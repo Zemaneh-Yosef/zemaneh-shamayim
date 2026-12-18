@@ -901,3 +901,25 @@ def add_base(tiles: Tiles, lat: float, lon: float, points: list, base: dict) -> 
         terrain_base.annotate(hz, surf, s, none_reason=reason)
         if ov:
             hz["base"]["override"] = ov
+
+
+def base_point(tiles: Tiles, lat: float, lon: float, *, height: float, base: dict) -> dict:
+    """/v1/base: the base level's candidates for one observer whose eye is `height` m above sea level, the
+    height the site computes the person's elevated times with. The answer has the shape of a point-mode
+    horizon_set with one point, so the site reads it the way it reads a vantage spot's, but no visible horizon
+    is traced: the candidates come from the stored surface alone, a few milliseconds once it is built.
+
+    The entries cover every multiple of terrain_base.AZ_STEP over the half of the sky each event happens in:
+    the Sun rises in the east (azimuth 0 to 180 deg) and sets in the west (180 to 360) whatever the date, the
+    latitude or the air, so no range here depends on the year's declinations, the refraction or a margin."""
+    from zemaneh_shamayim.terrain import terrain_base
+    raw = tiles.ground(lat, lon)
+    floor = surface_floor(raw)
+    n = int(round(180.0 / terrain_base.AZ_STEP))
+    east = [round(i * terrain_base.AZ_STEP, 3) for i in range(n + 1)]
+    hz = {"lat": round(lat, 6), "lon": round(lon, 6), "ground": round(max(raw, floor), 1), "height": round(height, 2),
+          "groundM": round(raw, 1),
+          "sunrise": [{"azimuthDeg": a} for a in east],
+          "sunset": [{"azimuthDeg": round(180.0 + a, 3)} for a in east]}
+    add_base(tiles, lat, lon, [hz], base)
+    return {"mode": "base", "points": [hz], "params": {"lat": lat, "lon": lon, "heightM": height}}
