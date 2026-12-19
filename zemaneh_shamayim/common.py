@@ -77,14 +77,14 @@ DEFAULT_CONFIG = {
     "terrain": {
         "tiles_dir": "",          # default: <data_dir>/tiles (SRTM tiles are downloaded there as needed)
         "tiles_url": "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz",
-        "eye_m": 1.7,             # eye above the ground when no height is given
+        "eye_m": 1.8,             # eye above the ground when no height is given (terrain.EYE_M: ChaiTables' 1.8 m)
         "min_km": 1.0,            # terrain nearer than this is the observer's own surroundings
         "max_km": 150.0,
         "max_radius_km": 3.0,     # largest vantage radius (or bbox centre-to-corner) a request may ask for
         "max_area_radius_km": 30.0,  # largest official area (area=auto) the server will search
-                                  # (bigger areas get a coarser grid: max_candidates spots in all)
+                                  # (its vantage spots: one peak per terrain.MOSAIC_KM square at most)
         "min_grid_m": 50.0,
-        "max_candidates": 1200,   # larger areas get a coarser grid (~25 ms per candidate spot)
+        "max_candidates": 1200,   # the most vantage peaks searched, the highest (~25 ms each); the moon grid's spots
         "moon_percentile": 90.0,  # &moon=1 in an area: spots at this percentile of horizon height (high
                                   # horizon = late moonrise / early moonset; 100 = the single worst spot)
         "max_parallel": 2,        # horizon computations at once (each takes ~1-10 s of CPU): the number of

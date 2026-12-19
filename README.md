@@ -99,11 +99,11 @@ each) download; after that it is cached. The answer, shortened:
 
 ```jsonc
 {"mode": "point",
- "points": [{"lat": 31.7486, "lon": 35.2374, "ground": 755.4, "height": 757.1,
+ "points": [{"lat": 31.7486, "lon": 35.2374, "ground": 755.4, "height": 757.2,
              "sunrise": [{"azimuthDeg": 59.11, "distanceKm": 61.086, "heightM": 968.2, "floorM": 0.0},
                          ...],                       // one entry per 0.1° of azimuth
              "sunset": [...], "wins": [...]}],
- "params": {"radiusKm": 0.0, "eyeM": 1.7, "minKm": 1.0, "maxKm": 150.0, ...},
+ "params": {"radiusKm": 0.0, "eyeM": 1.8, "minKm": 1.0, "maxKm": 150.0, ...},
  "terrain": {"layers": "7e51933456", "sources": [...], "algo": 4}}
 ```
 
@@ -721,6 +721,7 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_terrain_base.py` | the base level on a stub terrain: a ridge under the observer removed, a wide plateau kept as land, a narrow river filled, candidates every half degree, the flag, an override with no base, no candidates where the land isn't bare earth, and the world lattice (the same profile from neighbouring nodes; a spot's candidates the same whatever area it was asked from) |
 | `test_terrain_alternates.py` | alternate horizon points on a stub terrain (a near ridge highest in standard refraction, a farther, higher one overtaking it in strong refraction) and `floorM` |
 | `test_moon_horizon.py` | moon horizons on analytic terrain: the Sun's output unchanged by `moon=1`, every moonrise / moonset direction of the 18.6-year cycle covered, the percentile in an area, the cache key |
+| `test_peaks.py` | an area's vantage spots as ChaiTables' Mosaic Search finds them, on made-up terrain: its 1 km squares and quarter-square checks, eye 1.8 m; a plain slope (no true peak, the area's highest point kept), one peak per hill and the lower of two tops 180 m apart dropped, the highest kept under a cap, and the vantage search choosing among the peaks only |
 | `test_horizon_workers.py` | horizons computed in worker processes: real searches on a synthetic tile outside the API process, one computation per place when 8 ask at once (more than `api.max_threads`), cached answers quick while two vantage searches run, a killed worker reported once and the pool started anew, errors carried back, the search time learned from the worker |
 | `test_request_limits.py` | what requests alone cannot make the server do: a map tile's zoom checked before any arithmetic on it, non-finite parameters refused, at most `terrain.max_waiting` requests waiting and `terrain.max_jobs` computations queued (the rest told "computing" at once), old finished jobs dropped, nothing fetched or built on a nearly full disk (`terrain.min_free_gb`) while stored answers are served |
 | `test_horizon_pending.py` | a slow first horizon: answered 503 "computing" in time with an estimate from the work left (the tiles its rays cross), computed once in the background however often it is asked for, then served; the timings learned and kept; a failure reported once, then retried |

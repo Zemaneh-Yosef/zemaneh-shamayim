@@ -2,7 +2,7 @@
 """Build terrain horizons for visible sunrise / sunset (command-line version of the server's /v1/horizon;
 same output, from the same terrain).
 
-    python3 -m zemaneh_shamayim.terrain.make_horizon LAT LON [--config PATH] [--height M | --eye 1.7] [--radius-km 0.8] [--out horizon.json]
+    python3 -m zemaneh_shamayim.terrain.make_horizon LAT LON [--config PATH] [--height M | --eye 1.8] [--radius-km 0.8] [--out horizon.json]
     python3 -m zemaneh_shamayim.terrain.make_horizon --bbox SOUTH,WEST,NORTH,EAST [--grid-m 100] [--out neighbourhood.json]
     python3 -m zemaneh_shamayim.terrain.make_horizon LAT LON --srtm [--tiles DIR] [--no-download]
     add --moon for moonrise / moonset horizons too (vantage spots at --moon-percentile, default 90)
@@ -64,7 +64,8 @@ def main(argv=None):
     ap.add_argument("--tiles", type=Path,
                     help="plain tile folder (default: terrain.tiles_dir of the config; with --srtm ./tiles)")
     ap.add_argument("--no-download", action="store_true", help="use only tiles already in the tile folder")
-    ap.add_argument("--eye", type=float, default=1.7, help="eye height above the ground, m (default 1.7)")
+    ap.add_argument("--eye", type=float, default=terrain.EYE_M,
+                    help=f"eye height above the ground, m (default {terrain.EYE_M}, ChaiTables' observer)")
     ap.add_argument("--height", type=float,
                     help="observer height above sea level, m (point mode; default ground + eye)")
     ap.add_argument("--radius-km", type=float, default=0.0, help="vantage search radius (default 0: this point)")

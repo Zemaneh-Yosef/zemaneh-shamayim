@@ -66,8 +66,24 @@ log = logging.getLogger("terrain")
 # Bump when a change here alters the horizons computed from the same terrain data (selection, sampling,
 # floors, ...): it is part of serve.py's cache key, so cached horizons are recomputed. Version 1 leaves the
 # key as it always was, so existing caches stay valid.
-ALGO_VERSION = 5                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
-                                    # 5: groundM, and the base level's candidates (terrain_base.py)
+ALGO_VERSION = 6                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
+                                    # 5: groundM, and the base level's candidates (terrain_base.py);
+                                    # 6: vantage spots are the area's peaks (peak_candidates), eye 1.8 m
+
+# The observer's eye above the ground where no height is given: ChaiTables' "typical 1.8 m for observer
+# height" (chaimkeller/software: hgtobs = 1.8 in rdhalba4.c, netzski6.c and MapModule.bas; the question in
+# CalProgram/AstronForm.frm). The vantage spots' eyes are their ground + this.
+EYE_M = 1.8
+
+# Vantage spots, as ChaiTables' "Search for highest points" finds them in its Mosaic Search
+# (chaimkeller/software, Maps&More/mapsearchfm.frm): the area is cut into squares MOSAIC_KM on a side and the
+# highest point of each is taken; it is dropped when a higher point lies within PEAK_REACH squares of it
+# along its east-west or north-south line ("check for a valid true and unique peak": it sits on a slope,
+# and the real top is beyond the square's border), and of two within PEAK_REACH squares of each other only
+# the higher is kept. Both numbers are that tool's own: txtMosaic defaults to "1" (km), and
+# both checks reach "a quarter of a mosaic".
+MOSAIC_KM = 1.0
+PEAK_REACH = 0.25
 
 R_EARTH = 6371008.8
 K_SELECT = 0.13
@@ -608,7 +624,7 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
     return best_a, best_d, best_h
 
 
-def horizon_for_point(tiles: Tiles, lat: float, lon: float, *, eye: float = 1.7, height: float | None = None,
+def horizon_for_point(tiles: Tiles, lat: float, lon: float, *, eye: float = EYE_M, height: float | None = None,
                       min_km: float = 1.0, max_km: float = 150.0, az_step: float = 0.1,
                       sides=("sunrise", "sunset"), az_ranges: dict | None = None,
                       floor: float | None = None) -> dict:
@@ -682,6 +698,102 @@ def candidate_grid(lat: float, lon: float, *, radius_km: float = 0.0, bbox=None,
             if math.hypot(ix * grid_m, iy * grid_m) <= radius_km * 1000 + 1e-6]
 
 
+def _area_box(lat: float, lon: float, radius_km: float, bbox):
+    """(south, west, north, east) of the area: bbox, or the square around the radius circle."""
+    if bbox is not None:
+        return tuple(bbox)
+    kx = M_PER_DEG * math.cos(math.radians(lat))
+    dy, dx = radius_km * 1000 / M_PER_DEG, radius_km * 1000 / kx
+    return lat - dy, lon - dx, lat + dy, lon + dx
+
+
+def mosaic_squares(lat: float, lon: float, *, radius_km: float = 0.0, bbox=None,
+                   mosaic_km: float = MOSAIC_KM) -> int:
+    """How many squares peak_candidates cuts the area into: the most peaks it can find there."""
+    s, w, n, e = _area_box(lat, lon, radius_km, bbox)
+    kx = M_PER_DEG * math.cos(math.radians(lat))
+    return (max(1, math.ceil((n - s) * M_PER_DEG / (mosaic_km * 1000) - 1e-9))
+            * max(1, math.ceil((e - w) * kx / (mosaic_km * 1000) - 1e-9)))
+
+
+def dem_step_deg(tiles: Tiles, lat: float, lon: float) -> float:
+    """The spacing (degrees) of the heights people stand on at (lat, lon): the fine data's where there is
+    any, else the elevation tile's own (1 arcsecond for SRTM / skadi)."""
+    if tiles.fine is not None:
+        return float(tiles.fine.step)
+    a = tiles.tile(math.floor(lat), math.floor(lon))
+    return 1.0 / (a.shape[0] - 1) if a is not None else 1.0 / 3600
+
+
+def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 0.0, bbox=None,
+                    floor: float = 0.0, mosaic_km: float = MOSAIC_KM, reach: float = PEAK_REACH,
+                    max_peaks: int | None = None, step_deg: float | None = None):
+    """The area's vantage spots, found as ChaiTables' Mosaic Search finds them (see MOSAIC_KM): its heights
+    sampled at the terrain's own spacing (dem_step_deg), squares mosaic_km on a side from its south-west
+    corner, the highest dry point of each square, kept when it is a true peak and the higher of any two within
+    reach * mosaic_km. The area's single highest point is always kept, even where higher land just outside it
+    makes it a slope: it is the highest place the area has. With max_peaks, the highest max_peaks (the
+    tool's "number of points", sorted by height).
+
+    Returns ([(lat, lon)], ground heights): highest first."""
+    s, w, n, e = _area_box(lat, lon, radius_km, bbox)
+    kx = M_PER_DEG * math.cos(math.radians(lat))
+    step = step_deg or dem_step_deg(tiles, lat, lon)
+    mlat, mlon = mosaic_km * 1000 / M_PER_DEG, mosaic_km * 1000 / kx
+    ny, nx = (max(1, math.ceil((n - s) / mlat - 1e-9)), max(1, math.ceil((e - w) / mlon - 1e-9)))
+    lats = np.arange(s, n + step / 2, step)
+    lons = np.arange(w, e + step / 2, step)
+    row_of = np.minimum(((lats - s) / mlat).astype(int), ny - 1)
+    col_of = np.minimum(((lons - w) / mlon).astype(int), nx - 1)
+    tops = []                                     # (height, lat, lon) of each square, in ChaiTables' order
+    for iy in range(ny):
+        la = lats[row_of == iy]
+        if not len(la):
+            continue
+        LA, LO = np.meshgrid(la, lons, indexing="ij")
+        H = tiles.ground_heights(LA.ravel(), LO.ravel()).reshape(LA.shape)
+        ok = H >= floor - 3.0                     # not in the sea / a bay (as vantage_search's spots)
+        if bbox is None:
+            ok &= np.hypot((LA - lat) * M_PER_DEG, (LO - lon) * kx) <= radius_km * 1000 + 1e-6
+        H = np.where(ok, H, -np.inf)
+        for ix in range(nx):
+            cols = np.where(col_of == ix)[0]
+            if not len(cols):
+                continue
+            sub = H[:, cols]
+            k = int(np.argmax(sub))
+            r, c = divmod(k, sub.shape[1])
+            if np.isfinite(sub[r, c]):
+                tops.append((float(sub[r, c]), float(la[r]), float(lons[cols[c]])))
+    if not tops:
+        return [], np.array([])
+    best = max(tops)
+    # the true-peak check: nothing higher along the square's east-west and north-south lines through it
+    k = np.arange(1, math.floor(reach * mosaic_km * 1000 / (step * M_PER_DEG)) + 1)
+    kl = np.arange(1, math.floor(reach * mosaic_km * 1000 / (step * kx)) + 1)
+    valid = []
+    for h, la, lo in tops:
+        ys = np.concatenate([la + k * step, la - k * step, np.full(2 * len(kl), la)])
+        xs = np.concatenate([np.full(2 * len(k), lo), lo + kl * step, lo - kl * step])
+        if not len(ys) or tiles.ground_heights(ys, xs).max() <= h:
+            valid.append((h, la, lo))
+    # the uniqueness check: of two peaks nearer than reach * mosaic_km, the higher (the earlier on a tie)
+    kept: list = []
+    for h, la, lo in valid:
+        near = [j for j, (_, a, b) in enumerate(kept)
+                if math.hypot((a - la) * M_PER_DEG, (b - lo) * kx) < reach * mosaic_km * 1000]
+        if not near:
+            kept.append((h, la, lo))
+        elif h > kept[near[0]][0]:
+            kept[near[0]] = (h, la, lo)
+    if best not in kept:
+        kept.append(best)
+    kept.sort(key=lambda t: -t[0])
+    if max_peaks:
+        kept = kept[:max_peaks]
+    return [(la, lo) for _, la, lo in kept], np.array([h for h, _, _ in kept])
+
+
 def _select(prof: np.ndarray, tol_deg: float, max_points: int):
     """Fewest candidate spots so that every azimuth (column of prof: angle proxies [rad]) has one with the
     lowest horizon, within tol_deg. Returns (chosen candidate indices, boolean matrix: good enough)."""
@@ -706,23 +818,18 @@ def _select(prof: np.ndarray, tol_deg: float, max_points: int):
 
 
 def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None,
-                   grid_m: float = 100.0, eye: float = 1.7, min_km: float = 1.0, max_km: float = 150.0,
+                   grid_m: float = 100.0, eye: float = EYE_M, min_km: float = 1.0, max_km: float = 150.0,
                    max_points: int = 12, tol_deg: float = 0.003, max_candidates: int | None = None,
                    moon: bool = False, moon_percentile: float = 90.0) -> dict:
-    """Spots within radius_km of (lat, lon), or inside bbox (south, west, north, east), whose horizon is
-    the lowest somewhere in the sunrise / sunset directions, each with its full-resolution horizon and
-    the azimuths where it wins. With max_candidates, grid_m is widened until the grid fits.
-    With moon, also the composite moon horizon at moon_percentile (see moon_horizon)."""
-    cands = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
-    while max_candidates and len(cands) > max_candidates:
-        grid_m *= math.sqrt(len(cands) / max_candidates) * 1.02
-        cands = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
+    """The area's peaks (peak_candidates: within radius_km of (lat, lon), or inside bbox (south, west, north,
+    east)) whose horizon is the lowest somewhere in the sunrise / sunset directions, each with its
+    full-resolution horizon and the azimuths where it wins: the earliest sunrise and latest sunset among them,
+    as ChaiTables takes among its vantage points. With max_candidates, the highest that many peaks.
+    With moon, also the composite moon horizon at moon_percentile (see moon_horizon), over a grid of every
+    spot (grid_m apart, widened until max_candidates fit): the Moon is for everyone in the area, not its peaks."""
     floor = surface_floor(tiles.ground(lat, lon))
-    raw = tiles.ground_heights(np.array([c[0] for c in cands]), np.array([c[1] for c in cands])) if cands else np.array([])
-    # spots in the sea / a bay (below sea level where the area isn't a depression) can't be stood on
-    dry = raw >= floor - 3.0
-    if dry.any():
-        cands, raw = [c for c, k in zip(cands, dry) if k], raw[dry]
+    cands, raw = peak_candidates(tiles, lat, lon, radius_km=radius_km, bbox=bbox, floor=floor,
+                                 max_peaks=max_candidates)
     if not cands:
         cands, raw = [(lat, lon)], np.array([tiles.ground(lat, lon)])
     grounds = np.maximum(raw, floor)
@@ -751,10 +858,22 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
             hz[side] = [q for q in hz[side] if keep(q["azimuthDeg"])]
         points.append(hz)
     points.sort(key=lambda q: -sum(b - a for r in q["wins"].values() for a, b in r))
-    out = {"candidates": len(cands), "gridM": round(grid_m, 1), "points": points}
+    out = {"candidates": len(cands), "mosaicKm": MOSAIC_KM, "points": points}
     if moon:
-        out["moon"] = moon_horizon(tiles, lat, lon, cands, grounds + eye, floor=floor, min_km=min_km,
-                                   max_km=max_km, percentile=moon_percentile)
+        spots = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
+        while max_candidates and len(spots) > max_candidates:
+            grid_m *= math.sqrt(len(spots) / max_candidates) * 1.02
+            spots = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
+        h = tiles.ground_heights(np.array([c[0] for c in spots]), np.array([c[1] for c in spots])) \
+            if spots else np.array([])
+        dry = h >= floor - 3.0
+        if dry.any():
+            spots, h = [c for c, k in zip(spots, dry) if k], h[dry]
+        if not spots:
+            spots, h = [(lat, lon)], np.array([tiles.ground(lat, lon)])
+        out["moon"] = moon_horizon(tiles, lat, lon, spots, np.maximum(h, floor) + eye, floor=floor,
+                                   min_km=min_km, max_km=max_km, percentile=moon_percentile)
+        out["moon"]["gridM"] = round(grid_m, 1)
     return out
 
 
@@ -835,7 +954,7 @@ def _ranges(azs: list[float], step: float):
 
 
 def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None, *, radius_km: float = 0.0,
-                bbox=None, grid_m: float = 100.0, eye: float = 1.7, height: float | None = None,
+                bbox=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
                 min_km: float = 1.0, max_km: float = 150.0, max_candidates: int | None = None,
                 moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None) -> dict:
     """What the API returns: the exact point, or the vantage winners within radius_km of it or inside

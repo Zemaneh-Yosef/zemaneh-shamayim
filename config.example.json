@@ -58,7 +58,7 @@
   "terrain": {
     "tiles_dir": "",
     "tiles_url": "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz",
-    "eye_m": 1.7,
+    "eye_m": 1.8,
     "min_km": 1.0,
     "max_km": 150.0,
     "max_radius_km": 3.0,

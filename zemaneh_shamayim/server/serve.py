@@ -2,7 +2,7 @@
 """HTTP API: temperature profiles along the sunrise / sunset direction.
 
     GET /v1/path-profiles?lat=40.71&lon=-74.01[&from=2026-10-05][&days=8][&ensemble=1][&typical=1]
-    GET /v1/horizon?lat=31.7486&lon=35.2374[&radius_km=0.8 | &bbox=S,W,N,E][&grid_m=100][&eye=1.7][&height=..][&min_km=1][&moon=1]
+    GET /v1/horizon?lat=31.7486&lon=35.2374[&radius_km=0.8 | &bbox=S,W,N,E][&grid_m=100][&eye=1.8][&height=..][&min_km=1][&moon=1]
     GET /v1/horizon?lat=40.609283058016736&lon=-73.96828881865329&area=auto[&radius_km=..][&outline=1]   (the official area containing the point; area=finest: its finest unit; outline=1 adds its polygons)
     GET /v1/terrain-version?<the same query as /v1/horizon>   ({"fine": ..., "layers": ..., "algo": ...}: is a stored horizon current?)
     GET /v1/base?lat=40.609283058016736&lon=-73.96828881865329&height=12.5   (base-level candidates for this eye, every 0.5 degrees of azimuth)
@@ -870,8 +870,15 @@ class Horizons:
                 continue
             tiles += 1
         fine = self.tiles.fine.missing(*self._reach(p, self.fine["km"])) if self.fine else 0
-        spots = 1 if not (p["bbox"] or p["radius_km"] > 0) else min(int(self.cfg["max_candidates"]), len(
-            terrain.candidate_grid(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"], grid_m=p["grid_m"] or 100.0)))
+        # an area's vantage spots are its peaks, one per mosaic square at most (terrain.peak_candidates);
+        # with the moon, also every spot of its grid
+        spots = 1
+        if p["bbox"] or p["radius_km"] > 0:
+            cap = int(self.cfg["max_candidates"])
+            spots = min(cap, terrain.mosaic_squares(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"]))
+            if p.get("moon"):
+                spots += min(cap, len(terrain.candidate_grid(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"],
+                                                              grid_m=p["grid_m"] or 100.0)))
         return {"tileKind": "tile" if builds else "skadi", "tiles": tiles, "fineChunks": fine, "spots": spots}
 
     def _admit(self, what: str, now: float) -> None:

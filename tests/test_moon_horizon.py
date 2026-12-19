@@ -45,6 +45,9 @@ class FakeTiles(terrain.Tiles):
     def height(self, lat, lon):
         return float(self.heights(np.array([lat]), np.array([lon]))[0])
 
+    def tile(self, lat_i, lon_i):              # no tile array: terrain.dem_step_deg takes the SRTM spacing
+        return None
+
 
 def sun_only(res: dict) -> dict:
     """The result without its moon entry, for comparing with a sun-only request."""
