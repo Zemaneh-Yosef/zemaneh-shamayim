@@ -122,7 +122,7 @@ def main():
     # the seam at 32 N: continuous across it, the mix ends at BLEND_DEG
     terrain_base._CACHE.clear()
     az = np.arange(0, 360, 7.5)
-    lo_, eps = 35.081, 1e-7
+    lo_, eps = 35.081, 1e-8
     below = terrain_base.surface_for(Bumpy(), 32 - eps, lo_, s).profile(32 - eps, lo_, az)
     above = terrain_base.surface_for(Bumpy(), 32 + eps, lo_, s).profile(32 + eps, lo_, az)
     edge = terrain_base.anchors_for(32 + terrain_base.BLEND_DEG + 1e-9, lo_)

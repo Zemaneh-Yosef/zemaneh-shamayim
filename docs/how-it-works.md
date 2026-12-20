@@ -182,7 +182,7 @@ calculator adds Earth curvature and refraction for the day's air.
   HaNatziv this moves the visible sunrise 1.4 s later on average, at most 6.2 s.
 * **`alternates`.** Which point is highest depends on the refraction it is chosen with (standard air,
   k = 0.13): a strong inversion can make a farther, higher ridge the one that hides the Sun. So where
-  another coefficient from −0.2 to 0.9 would pick a different point, the entry also lists it under
+  another coefficient from −0.2 to 0.9 (every 0.05) would pick a different point, the entry also lists it under
   `alternates` (`[[distanceKm, heightM], ...]`, usually absent); the calculator traces the ray to each
   through the day's air and keeps the highest.
 * **`floorM`.** The lowest surface the line of sight crosses out to its farthest point (a lake's own
@@ -232,7 +232,8 @@ calculator adds Earth curvature and refraction for the day's air.
 
 The response's `terrain.algo` numbers these versions of the method: 3 added `alternates` and `floorM`, 4
 the widened directions and the crest refinement, 5 `groundM` and the base level's candidates, 6 the
-1.8 m eye and the vantage spots above (the grid and the peaks, each traced in full, horizons whole).
+1.8 m eye and the vantage spots above (the grid and the peaks, each traced in full, horizons whole), 7
+alternates every 0.05 of the coefficient instead of five values.
 
 ### Caching, slow first answers and worker processes
 

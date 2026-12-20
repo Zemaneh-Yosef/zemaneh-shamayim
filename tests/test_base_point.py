@@ -123,8 +123,11 @@ def part2(tmp: Path):
           f"a first surface: 503 computing within answer_within_s (retry in {body.get('retryAfterS')} s)")
     st2, _, _ = get(url)
     check(st2 == 503 and builds["n"] == 1, "asking again joins the same build")
-    time.sleep(1.2)
+    until = time.monotonic() + 120                        # the build itself takes some seconds
     st, body, hdr = get(url)
+    while st == 503 and time.monotonic() < until:
+        time.sleep(0.5)
+        st, body, hdr = get(url)
     hz = body["points"][0] if st == 200 else {}
     check(st == 200 and body["mode"] == "base" and hz.get("height") == 101.5 and hz.get("groundM") == 100.0,
           f"then answered: eye {hz.get('height')}, ground {hz.get('groundM')}")

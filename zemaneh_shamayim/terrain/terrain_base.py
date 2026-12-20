@@ -15,7 +15,7 @@ Definition C of the report "Elevation-adjusted sunrise from the terrain":
      goes, plateaus like Moab stay as land (Decision 1).
   4. For every azimuth of an observer's horizon, sample that surface from 1 to 150 km and keep the points that
      could be the horizon in some air: those that maximise (z - eye)/d - d(1 - k)/2R for a refraction
-     coefficient k from -0.5 (hot afternoons) to 0.9 (strong inversions), plus any local maximum within
+     coefficient k from -0.5 (hot afternoons) to 0.9 (strong inversions), plus any other crest within
      NEAR_DEG of winning, so a real (curved, not constant-k) ray can't pick one that was dropped. At k >= 1
      the ray bends as fast as the Earth and no point wins on height alone; the site then uses its
      standard-air base.
@@ -23,7 +23,7 @@ Definition C of the report "Elevation-adjusted sunrise from the terrain":
 The surface depends only on the terrain and the settings, never on who asked: its cells lie on one world
 lattice (rows every GRID_KM of latitude; columns every GRID_KM of longitude, measured at the middle of each
 whole degree of latitude), so every spot's candidates depend on its own coordinates alone, like its sunrise
-and sunset, and not on the area it was asked from. Where the cells fall moves a time by up to ~15 s, so a
+and sunset, and not on the area it was asked from. Where the cells fall moves a time by several seconds, so a
 grid centred on the area (or on each spot) would give one spot different times from different requests,
 or two neighbouring spots different times. A surface is built around the lattice node (every ANCHOR_CELLS
 cells) nearest the spot and wide enough that any spot within reach of that node sees the same heights as
@@ -57,14 +57,25 @@ import numpy as np
 
 from zemaneh_shamayim.terrain import terrain
 
-VERSION = 2                        # bump when the surface or the candidates change for the same settings
-GRID_KM = 2.0
-ANCHOR_CELLS = 10                  # a surface is built around a world-lattice node every this many cells (20 km)
+VERSION = 3                        # bump when the surface or the candidates change for the same settings
+# Where the settings below come from, as recalled by the session that wrote them (commit cc26571). None is from a
+# published source or ChaiTables. The report named above is not in this repository, and the scripts behind its
+# measurements do not survive.
+# GRID_KM: the report used 2 km cells (appendix A12), which were not fine enough: against 0.25 km cells at 30
+# places near New York (equinox directions), times differed by 22-27 s at the 95th percentile with 2 or 1 km,
+# 4-5 s with 0.5 km. 0.5 also fills the whole fill_km (at 2 km, a 5 km fill was 4 km).
+GRID_KM = 0.5
+ANCHOR_CELLS = 40                  # a surface is built around a world-lattice node every this many cells (20 km)
+# 0.05 deg (5.5 km): unmixed, the seam reached 34 s (Philadelphia, 40 N); mixed over this width, 1.1 km steps
+# across it are no larger than within one band (measured, commit eff990a).
 BLEND_DEG = 0.05                   # within this of a whole degree of latitude, both bands' surfaces are mixed
 D_KM = np.arange(1.0, 150.0 + 1e-9, 0.5)
 K_RANGE = np.round(np.arange(-0.5, 0.9 + 1e-9, 0.1), 2)
+# The safety margin for a curved ray (step 4 above): how near to winning a crest must come to be kept. A choice
+# from appendix A12. Every such crest is kept: a cap of four (to version 2) dropped crests in 31% of directions
+# near New York. Under a constant k, keeping them all errs by at most 0.7 s there, keeping none by 1.7 s; a ray
+# whose k varies along it is untested.
 NEAR_DEG = 0.02
-MAX_NEAR = 4
 AZ_STEP = 0.5                      # candidates on every entry at a multiple of this azimuth (the surface is smooth)
 K_STANDARD = terrain.K_SELECT
 DEPRESSION_M = terrain.DEPRESSION_M
@@ -81,6 +92,11 @@ DEPRESSIONS = [
     {"name": "Turpan Depression", "bbox": [42.5, 88.5, 43.2, 90.0]},
 ]
 
+# width_km: a choice the report (Decision 1) calls "a definition, not a measurement". At 60 places the largest
+# gap in Israel from the 120 km result was 1 min 49 s at 40 km, 52 s at 60, 34 s at 80 and 26 s at 100; from
+# 100 km real plateaus start to go (Sana'a moves 3 min 1 s). fill_km: a choice (Decision 2), so that the Hudson
+# by Monsey is filled; no other fill width was tried. check_km: the widest width the report considered.
+# flag_s: a choice; it marks a time that depends on the definition, not a measurable error.
 DEFAULTS = {"enabled": True, "width_km": 80.0, "fill_km": 5.0, "check_km": 120.0, "flag_s": 30.0,
             "max_non_bare": 0.01, "overrides": [], "depressions": DEPRESSIONS}
 
@@ -109,19 +125,28 @@ def override_for(s: dict, lat: float, lon: float) -> dict | None:
     return None
 
 
-def _disk(r: int) -> list[tuple[int, int]]:
-    return [(i, j) for i in range(-r, r + 1) for j in range(-r, r + 1) if i * i + j * j <= r * r]
+def _run(a: np.ndarray, w: int, op) -> np.ndarray:
+    """The running maximum (or minimum) over 2w + 1 cells along each row, edges extended."""
+    p = np.pad(a, ((0, 0), (w, w)), mode="edge")
+    size, have = 2 * w + 1, 1
+    while have * 2 <= size:                               # windows of 2, 4, 8, ... cells
+        p, have = op(p[:, :-have], p[:, have:]), have * 2
+    return op(p[:, :-(size - have)], p[:, size - have:]) if size > have else p
 
 
 def _rank(a: np.ndarray, r: int, op) -> np.ndarray:
-    """Grey dilation (op=np.maximum) or erosion (np.minimum) with a disk of radius r cells, edges extended."""
+    """Grey dilation (op=np.maximum) or erosion (np.minimum) with a disk of radius r cells, edges extended.
+    The disk is taken row by row (each row of it is a running window), so the cost grows with r, not r**2."""
     if r <= 0:
         return a.copy()
-    p = np.pad(a, r, mode="edge")
-    n, m = a.shape
+    n = a.shape[0]
+    rows: dict[int, np.ndarray] = {}                      # half-width -> a's running windows of that width
     out = None
-    for i, j in _disk(r):
-        win = p[r + i:r + i + n, r + j:r + j + m]
+    for i in range(-r, r + 1):
+        w = math.isqrt(r * r - i * i)
+        if w not in rows:
+            rows[w] = np.pad(_run(a, w, op), ((r, r), (0, 0)), mode="edge")
+        win = rows[w][r + i:r + i + n]
         out = win.copy() if out is None else op(out, win, out=out)
     return out
 
@@ -175,7 +200,7 @@ def anchors_for(lat: float, lon: float) -> list[tuple[tuple[int, int, int], floa
     """[(node, weight), ...] whose surfaces a spot's profiles mix. One node, except within BLEND_DEG of a whole
     degree of latitude, where the column spacing changes: there the nearest node of each band, weighted from
     1/2 each on the line to all its own at BLEND_DEG, so the times change smoothly across the line instead of
-    jumping (the 2 km cells' phase moves a time by up to ~30 s: 34 s measured at Philadelphia, 40 N)."""
+    jumping (the cells' phase differs between the bands: 34 s measured at Philadelphia, 40 N, with 2 km cells)."""
     band = band_of(lat)
     f = lat - band
     if f < BLEND_DEG:
@@ -209,10 +234,10 @@ class Blend:
 
 def half_cells(width_km: float, s: dict) -> int:
     """Cells each way from the node: the view (D_KM) + the opening's reach (its full width: erosion, then
-    dilation) + the closing's + the farthest a spot can be from its node, so no point of a spot's view
-    feels the grid's edge. (The check surface's wider opening can, at the far end; it only sets the flag.)"""
+    dilation) + the closing's + how far, east or north, a spot can be from a node next to its nearest one, so
+    any of those nodes gives it the same heights and no point of its view feels the grid's edge. (The check surface's wider opening can, at the far end; it only sets the flag.)"""
     reach = float(D_KM[-1]) + 2 * cells(width_km) * GRID_KM + 2 * cells(s["fill_km"]) * GRID_KM \
-        + ANCHOR_CELLS * GRID_KM * math.sqrt(2) / 2
+        + 1.5 * ANCHOR_CELLS * GRID_KM
     return int(math.ceil(reach / GRID_KM)) + 1
 
 
@@ -303,7 +328,7 @@ class Surface:
             H = np.asarray(tiles.heights(la, lo), dtype=float)
         else:                                              # shared with the neighbouring surfaces
             H = samples.heights(band, row - n // 2, col - n // 2, n)
-        H = sea_level(H, la, lo, s["depressions"])
+        H = sea_level(H, la, lo, s["depressions"]).astype(np.float32)   # half the memory, twice the speed
         self.status, self.reason = "ok", None
         if non_bare is not None:
             bad = {}
@@ -345,22 +370,19 @@ def _score(z: np.ndarray, eye: float, k: float) -> np.ndarray:
 
 def candidates(z: np.ndarray, eye: float) -> list[list[float]]:
     """[[distance km, height m], ...]: the points of one profile that can be the horizon for some k in K_RANGE,
-    with any local maximum within NEAR_DEG of the winner."""
+    with every other crest within NEAR_DEG of the winner."""
     keep: set[int] = set()
-    near: dict[int, float] = {}                           # local maximum -> how close it came to winning (rad)
+    near: set[int] = set()                                # local maxima within NEAR_DEG of a winner
     tol = math.radians(NEAR_DEG)
     for k in K_RANGE:
         v = _score(z, eye, float(k))
         best = float(v.max())
         keep.add(int(np.argmax(v)))
         peak = np.r_[v[0] >= v[1], (v[1:-1] >= v[:-2]) & (v[1:-1] >= v[2:]), v[-1] >= v[-2]]
-        for i in np.where(peak & (v >= best - tol))[0]:
-            near[int(i)] = min(near.get(int(i), tol), best - float(v[i]))
-    # a near winner counts when it is another crest, not a step along one a k already won (2 km: one grid
-    # cell), the MAX_NEAR closest to winning
+        near.update(int(i) for i in np.where(peak & (v >= best - tol))[0])
+    # a near winner counts when it is another crest, not a step along one a k already won (one grid cell)
     won = np.array(sorted(keep))
-    other = sorted((gap, i) for i, gap in near.items() if np.min(np.abs(D_KM[won] - D_KM[i])) > GRID_KM)
-    keep.update(i for _, i in other[:MAX_NEAR])
+    keep.update(i for i in near if np.min(np.abs(D_KM[won] - D_KM[i])) > GRID_KM)
     return [[round(float(D_KM[i]), 1), round(float(z[i]), 1)] for i in sorted(keep)]
 
 
@@ -372,7 +394,8 @@ def flag_seconds(surface: Surface, lat: float, lon: float, eye: float, az: np.nd
     ang = []
     for which in ("z", "check"):
         prof = surface.profile(lat, lon, a, which)
-        ang.append(np.degrees(np.arctan(_score(prof, eye, K_STANDARD).max(axis=1))))
+        # land at or above eye level gives no adjustment (the site's base is then the eye itself)
+        ang.append(np.minimum(0.0, np.degrees(np.arctan(_score(prof, eye, K_STANDARD).max(axis=1)))))
     rate = 15.0 / 3600.0 * math.cos(math.radians(lat)) * np.maximum(np.abs(np.sin(np.radians(a))), 0.2)
     return float(np.max(np.abs(ang[0] - ang[1]) / rate))
 
@@ -391,7 +414,7 @@ def tiles_under(la: np.ndarray, lo: np.ndarray) -> list[tuple[int, int]]:
 
 # Built surfaces on disk (serve.py: <data_dir>/base-surfaces; `terrain_base.py build` fills it ahead of time for
 # prebuild.py: the regions, the listed places, and every place in the horizon cache). A surface reads ~30 1x1 degree tiles
-# and takes 5-10 s to build; a stored one is ~50-100 KB and loads in milliseconds. One folder per settings
+# and takes some seconds to build; a stored one is compressed and loads in milliseconds. One folder per settings
 # signature and terrain key; each file keeps the revisions of the merged tiles it was built from (dem_layers.py
 # build --force), and is rebuilt when one changed.
 
@@ -418,8 +441,8 @@ def _load(path: Path, anchor, s: dict, width_km: float | None, revs_fn) -> "Surf
             meta = json.loads(str(f["meta"]))
             if revs_fn is not None and revs_fn([tuple(x) for x in meta["tiles"]]) != meta["revs"]:
                 return None
-            z = f["z"].astype(float)
-            zc = f["z_check"].astype(float) if "z_check" in f.files else None
+            z = f["z"].astype(np.float32)
+            zc = f["z_check"].astype(np.float32) if "z_check" in f.files else None
     except (OSError, ValueError, KeyError):
         return None
     surf = Surface.__new__(Surface)

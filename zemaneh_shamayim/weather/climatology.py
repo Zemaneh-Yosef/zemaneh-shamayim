@@ -42,7 +42,8 @@ NEAR_FIELD = re.compile(r"^t(\d+)m$")       # t80m: air temperature 80 m above t
 # A pressure level this close to the 2 m air or a fixed-height level (t80m, t100m) is left out of the column: it adds
 # nothing there, and in a climatology (each field averaged on its own) the two can disagree by a few metres, which
 # puts the higher of them at the higher pressure (seen: 950 hPa at 582.3 m, the 100 m air at 584.3 m and 950.23 hPa)
-# and makes the browser refuse the whole event.
+# and makes the browser refuse the whole event. In the GFS climatology such pairs stood 1-15 m apart, so the gap
+# is the top of that range (commit 989a710; tests/test_profile_levels.py).
 NEAR_LEVEL_GAP_M = 15.0
 MID_MONTH_DOY = [15.5, 45, 74.5, 105, 135.5, 166, 196.5, 227.5, 258, 288.5, 319, 349.5]
 GFS_SLOT_HOURS = 3                      # own climatology: 8 slots of 3 h (UTC)

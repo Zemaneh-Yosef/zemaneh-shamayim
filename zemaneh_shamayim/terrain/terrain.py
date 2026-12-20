@@ -67,10 +67,11 @@ log = logging.getLogger("terrain")
 # Bump when a change here alters the horizons computed from the same terrain data (selection, sampling,
 # floors, ...): it is part of serve.py's cache key, so cached horizons are recomputed. Version 1 leaves the
 # key as it always was, so existing caches stay valid.
-ALGO_VERSION = 6                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
+ALGO_VERSION = 7                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
                                     # 5: groundM, and the base level's candidates (terrain_base.py);
                                     # 6: eye 1.8 m; vantage spots: the grid and the peaks, each traced in
                                     # full, every spot lowest in some direction kept, horizons uncut
+                                    # 7: alternates every 0.05 of k
 
 # The observer's eye above the ground where no height is given: ChaiTables' "typical 1.8 m for observer
 # height" (chaimkeller/software: hgtobs = 1.8 in rdhalba4.c, netzski6.c and MapModule.bas; the question in
@@ -88,11 +89,18 @@ MOSAIC_KM = 1.0
 PEAK_REACH = 0.25
 
 R_EARTH = 6371008.8
+# The refraction coefficient that picks each direction's main point. 0.13 is the surveyor's customary value, from
+# Gauss's Hanover survey (mean 0.1306). ChaiTables uses about 0.17: netzski6_c_2/netzski6/netzski6.c
+# (chaimkeller/software) applies 8.15e3 * P/T^2 * 0.0277, i.e. k = 503 * P[hPa]/T[K]^2 * (0.0343 + dT/dh) at
+# 1013.25 hPa, 288.15 K and dT/dh = -0.0065 K/m. K_ALTERNATES covers both.
 K_SELECT = 0.13
 REFF = R_EARTH / (1 - K_SELECT)
 # Refraction coefficients the alternates are chosen with: from superadiabatic air over hot ground through
-# strong surface inversions (k = 1 is a ray as curved as the Earth)
-K_ALTERNATES = (-0.2, 0.0, 0.3, 0.6, 0.9)
+# strong surface inversions (k = 1 is a ray as curved as the Earth). By the formula above (1013.25 hPa, 15 C),
+# -0.2 is air cooling 0.067 K per m of height and 0.9 an inversion of 0.11 K per m. Every 0.05: on four places
+# near New York, against every 0.01, the highest point offered is within 0.16' (3.0 points a direction). Five
+# values (-0.2, 0, 0.3, 0.6, 0.9, to version 6) were up to 1.2' too low.
+K_ALTERNATES = tuple(round(-0.2 + 0.05 * i, 2) for i in range(23))
 SKADI = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz"
 
 # Called as f(kind, seconds) after each piece of terrain is fetched or built: "skadi" (a 1" tile downloaded),
@@ -336,6 +344,9 @@ SUN_MAX_DEC_DEG = 23.44
 # terrain lower than the Sun's true altitude by this no longer hides any of its disk: its semidiameter (0.27 deg)
 # plus room for terrestrial refraction; the astronomical refraction near the horizon (0.2-0.5 deg) only lowers the
 # threshold further
+# The largest semidiameter is 0.2667 * (1 + 0.017) = 0.271 deg (ChaiTables, CalProgram/Zmanimform.frm), which
+# leaves 0.23 deg. With at least 0.2 deg of astronomical refraction, that covers a ridge 150 km away up to
+# k = 0.77: (k - K_SELECT) * 150 km / (2 R_EARTH) <= 0.43 deg
 SUN_CLEAR_DEG = 0.5
 SUN_EDGE_PAD_DEG = 1.0      # past the last direction that hides it: the limb's reach (0.27 deg / cos alt) and more
 SUN_EXTEND_STEP_DEG = 0.5
@@ -516,7 +527,9 @@ def steps_for(tiles: "Tiles", min_km: float, max_km: float, fine: bool = True) -
 # -85 m within the tile, -3200 m further out. The line of sight meets the water surface, not the sea
 # floor, so heights are raised to sea level. Places really below sea level (Dead Sea, Jordan valley,
 # Death Valley, Caspian) keep their heights when the observer stands in one (ground below
-# DEPRESSION_M); there the floor is the observer's own ground instead.
+# DEPRESSION_M); there the floor is the observer's own ground instead. -20 m lies between the Netherlands'
+# lowest polder (Zuidplaspolder, about -6.8 m, land held dry below the sea) and the shallowest of the great
+# basins (the Caspian, about -28 m).
 DEPRESSION_M = -20.0
 
 
@@ -576,7 +589,14 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
             peak[:, 0], peak[:, -1] = ang[:, 0], ang[:, -1]
             top = np.argsort(-peak, axis=1)[:, :REFINE_PEAKS]
             centres = [top] + [np.argmax(rise - ds[None, :] * ((1 - kc) / (2 * R_EARTH)), axis=1)[:, None] for kc in kcs]
-            centres = np.concatenate(centres, axis=1)                      # (rows, windows)
+            centres = np.sort(np.concatenate(centres, axis=1), axis=1)     # (rows, windows)
+            # many coefficients share a highest step: sample each window once (rows with fewer repeat their last)
+            first = np.ones(centres.shape, bool)
+            first[:, 1:] = centres[:, 1:] != centres[:, :-1]
+            count = first.sum(axis=1)
+            packed = np.take_along_axis(centres, np.argsort(~first, axis=1, kind="stable"), axis=1)
+            slot = np.minimum(np.arange(count.max())[None, :], count[:, None] - 1)
+            centres = np.take_along_axis(packed, slot, axis=1)
             lo, hi = ds[np.clip(centres - REFINE_REACH, 0, n - 1)], ds[np.clip(centres + REFINE_REACH, 0, n - 1)]
             f = np.linspace(0.0, 1.0, REFINE_SAMPLES)
             dr = (lo[:, :, None] + (hi - lo)[:, :, None] * f[None, None, :]).reshape(len(a), -1)

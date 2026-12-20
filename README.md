@@ -500,19 +500,19 @@ Visitors get the new horizons at their app's next daily terrain check, only wher
 
 Each horizon also carries the land its sunrise and sunset lie on with the mountains taken out
 ([`terrain_base.py`](terrain_base.py)): the website measures the observer's height for elevated sunrise and sunset
-from that land instead of from the sea. The server samples the bare-earth heights on a 2 km grid, raises the
+from that land instead of from the sea. The server samples the bare-earth heights on a 0.5 km grid, raises the
 sea floor to sea level (except in the listed depressions, whose land below sea level is real), fills dips narrower than `fill_km` (5), removes hills narrower than `width_km` (80),
 and sends, for every half degree of the sunrise and sunset directions, the few points of that surface that can be
 the horizon in some air (`baseCandidates`, `[distance km, height m]`), each spot from its own coordinates.
 
-The grid's cells lie on one world lattice (rows every 2 km of latitude; columns every 2 km of longitude at the
+The grid's cells lie on one world lattice (rows every 0.5 km of latitude; columns every 0.5 km of longitude at the
 middle of each whole degree of latitude), and each surface reaches far enough that no point of a 150 km view
 feels its edge. So a spot's candidates depend on that spot alone, as its sunrise and sunset do, and not on the
-area it was asked from: a grid centred on the area moved a spot's times by up to ~15 s with where its cells fell.
+area it was asked from: a grid centred on the area would move a spot's times by several seconds with where its cells fell.
 Spots near each other share one surface (around the lattice node every 20 km nearest them, `base.anchors`:
 `[band, row, column, weight]`). Within 0.05° of a whole degree of latitude, where the column spacing changes, the
 surfaces of both bands are mixed by distance (half each on the line), so the times change smoothly across it:
-on one grid alone they jumped by up to 34 s there (Philadelphia, 40° N). The website's calculator picks the horizon among them in
+on one grid alone they jumped by up to 34 s there (Philadelphia, 40° N, measured with 2 km cells). The website's calculator picks the horizon among them in
 the day's air and turns its dip into the base. Each point says how it went in `base`: `status` `ok`, or `none` /
 `no-bare-earth` with a `reason`, and `flagSeconds` / `flagged` where widening the removal to `check_km` (120) would
 still move the times by `flag_s` (30) seconds or more; such a place is decided by hand.
@@ -522,7 +522,7 @@ horizon's candidates are chosen for its vantage spot's eye (ground + `eye`), whi
 person's own height, so it asks for theirs. There is no default `height`. Its entries cover every multiple of
 `AZ_STEP` from 0° to 180° (sunrise) and 180° to 360° (sunset), because the Sun rises in the east and sets in the
 west on every date and latitude; no range taken from the season or the air, so no margin. It needs only the base
-surface (~5–10 s to build the first time near a place; a `503` with `"computing": true` until then, like
+surface (some seconds to build the first time near a place; a `503` with `"computing": true` until then, like
 `/v1/horizon`), and is kept 30 days in the CDN, purged with the terrain.
 
 Set in `terrain.base`:
@@ -541,10 +541,10 @@ Set in `terrain.base`:
 * `enabled: false` turns it off.
 
 The settings are part of the stored horizons' key and of `/v1/terrain-version` (`base`), so changing them
-recomputes. A surface reads about 30 1° tiles and takes 5-10 s to build. It is kept on disk
-(`<data_dir>/base-surfaces`, ~50-100 KB each) and rebuilt only when a merged tile under it is first built or
+recomputes. A surface reads about 30 1° tiles and takes about 7 s to build, plus reading the tiles. It is kept on disk
+(`<data_dir>/base-surfaces`, compressed) and rebuilt only when a merged tile under it is first built or
 rebuilt. `deploy/prebuild.sh` builds them ahead of time ([Building ahead](#building-ahead)): all of Israel
-(`deploy/prebuild-regions.txt`; ~260 surfaces, ~30-40 min, ~20 MB) and, through the horizons it asks for, every
+(`deploy/prebuild-regions.txt`; ~260 surfaces) and, through the horizons it asks for, every
 place visitors use; or one place with `venv/bin/python -m zemaneh_shamayim.terrain.terrain_base build --around LAT LON --radius-km R`
 (`--bbox S,W,N,E` for a region, `--count` to only count). A run samples the cells neighbouring surfaces share
 once and builds `--jobs` of them at a time (default `terrain.max_parallel`). A surface reads the 1″ tiles alone, not the fine
