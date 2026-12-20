@@ -219,7 +219,10 @@ calculator adds Earth curvature and refraction for the day's air.
   distance steps, no crest refinement) and sending each kept spot's horizon only 3° around where it wins
   (`terrain.algo` 5 and before) was up to 8.6 s off at sunrise and 26.8 s at sunset. The sketch misses
   narrow gaps between its directions and the exact tops of near ridges, and a cut horizon drops a spot
-  exactly where, by its own height's refraction, it sees the Sun first.
+  exactly where, by its own height's refraction, it sees the Sun first. The check it had been given (Brooklyn,
+  0.8 km, about 55 sunrises from ChaiTables' table, against a separate 49-spot brute-force grid, within
+  -5.0 to +3.4 s) covered sunrise only, at one place, and against other spots than the ones it chose from, so
+  it measured the choice's error only mixed with the two grids' difference.
 
   The cost: an area of ~700 candidates takes ~4-10 minutes of one core (0.35-0.85 s a spot: horizon timing
   learns it), so `prebuild.py` computes the places visitors use ahead of them; and the answer is larger
