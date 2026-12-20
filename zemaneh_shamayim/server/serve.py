@@ -870,15 +870,13 @@ class Horizons:
                 continue
             tiles += 1
         fine = self.tiles.fine.missing(*self._reach(p, self.fine["km"])) if self.fine else 0
-        # an area's vantage spots are its peaks, one per mosaic square at most (terrain.peak_candidates);
-        # with the moon, also every spot of its grid
+        # an area's vantage spots: every spot of its grid (max_candidates at most) and its peaks, one per mosaic
+        # square at most (terrain.vantage_search); the moon's horizon reuses the grid
         spots = 1
         if p["bbox"] or p["radius_km"] > 0:
-            cap = int(self.cfg["max_candidates"])
-            spots = min(cap, terrain.mosaic_squares(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"]))
-            if p.get("moon"):
-                spots += min(cap, len(terrain.candidate_grid(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"],
-                                                              grid_m=p["grid_m"] or 100.0)))
+            spots = min(int(self.cfg["max_candidates"]), len(terrain.candidate_grid(
+                lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"], grid_m=p["grid_m"] or 100.0)))
+            spots += terrain.mosaic_squares(lat0, lon0, radius_km=p["radius_km"], bbox=p["bbox"])
         return {"tileKind": "tile" if builds else "skadi", "tiles": tiles, "fineChunks": fine, "spots": spots}
 
     def _admit(self, what: str, now: float) -> None:

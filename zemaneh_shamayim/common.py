@@ -82,9 +82,9 @@ DEFAULT_CONFIG = {
         "max_km": 150.0,
         "max_radius_km": 3.0,     # largest vantage radius (or bbox centre-to-corner) a request may ask for
         "max_area_radius_km": 30.0,  # largest official area (area=auto) the server will search
-                                  # (its vantage spots: one peak per terrain.MOSAIC_KM square at most)
+                                  # (bigger areas get a coarser grid: max_candidates spots in all, plus the peaks)
         "min_grid_m": 50.0,
-        "max_candidates": 1200,   # the most vantage peaks searched, the highest (~25 ms each); the moon grid's spots
+        "max_candidates": 1200,   # larger areas get a coarser grid (~25 ms per candidate spot); the area's peaks are added
         "moon_percentile": 90.0,  # &moon=1 in an area: spots at this percentile of horizon height (high
                                   # horizon = late moonrise / early moonset; 100 = the single worst spot)
         "max_parallel": 2,        # horizon computations at once (each takes ~1-10 s of CPU): the number of

@@ -6,7 +6,7 @@
   3. two hills and a pair of tops 180 m apart in neighbouring squares: one peak per hill, the lower of the
      pair dropped as not unique
   4. max_peaks keeps the highest
-  5. vantage_search chooses among those peaks only, and says so (mosaicKm)
+  5. vantage_search searches the grid and those peaks together (gridM, peaks, mosaicKm)
 
     python3 tests/test_peaks.py
 """
@@ -95,13 +95,18 @@ def main():
     assert len(spots1) == 1 and near(spots1[0], HILL_A)
     print("   ok: the highest only")
 
-    print("5. vantage_search chooses among the peaks")
-    res = terrain.vantage_search(tiles, lat0, lon0, bbox=BBOX, max_km=20.0)
-    assert res["candidates"] == 2 and res["mosaicKm"] == terrain.MOSAIC_KM and "gridM" not in res, res.keys()
-    assert res["points"] and all(any(near((q["lat"], q["lon"]), t) for t in (HILL_A, HILL_B)) for q in res["points"])
+    print("5. vantage_search searches the grid and the peaks together")
+    grid_m = 400.0                                  # coarse enough to step over the hilltops
+    res = terrain.vantage_search(tiles, lat0, lon0, bbox=BBOX, grid_m=grid_m, max_km=20.0)
+    grid = [c for c in terrain.candidate_grid(lat0, lon0, bbox=BBOX, grid_m=grid_m)
+            if tiles.ground(*c) >= -3.0]
+    assert res["peaks"] == 2 and res["candidates"] == len(grid) + 2, (res["peaks"], res["candidates"], len(grid))
+    assert res["gridM"] == grid_m and res["mosaicKm"] == terrain.MOSAIC_KM
+    assert res["points"]
     for q in res["points"]:
         assert abs(q["height"] - (q["ground"] + terrain.EYE_M)) < 0.11, q   # (rounded to 0.1 m)
-    print(f"   ok: {len(res['points'])} vantage point(s), each on a peak, eye ground + {terrain.EYE_M} m")
+    print(f"   ok: {res['candidates']} spots ({len(grid)} grid + 2 peaks), {len(res['points'])} vantage point(s), "
+          f"eye ground + {terrain.EYE_M} m")
     print("all peak tests passed")
 
 

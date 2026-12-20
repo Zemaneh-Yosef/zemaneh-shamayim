@@ -153,9 +153,9 @@ works for any place between 60°S and 60°N, inside your regions or not.
 |---|---|---|
 | `area` | – | `auto` (or `city`): the whole official area the point is in; `finest`: the finest official unit. See [Official areas](#official-areas-areaauto); the response's `area` names it |
 | `outline` | – | `1`: with `area`, the response's `area` also carries its boundary (`polygons`), so a client can tell which later fixes share the answer |
-| `radius_km` | 0 | 0: the exact coordinates. > 0: search the peaks within this radius (capped by `terrain.max_radius_km`, default 3; see *Areas* below) and return the few that see lowest in some direction |
-| `bbox` | – | `south,west,north,east`: search the peaks inside this box instead of a circle (e.g. a neighbourhood). `lat`/`lon` may be left out (box centre). Centre-to-corner distance is capped by `terrain.max_radius_km` (3 km); of more than `terrain.max_candidates` (1200) peaks, the highest that many |
-| `grid_m` | 100 | with `moon=1`, the spacing of the grid of spots the Moon's horizon is taken over (minimum `terrain.min_grid_m`, 50; widened until `terrain.max_candidates` spots fit) |
+| `radius_km` | 0 | 0: the exact coordinates. > 0: search a grid of spots and the peaks within this radius (capped by `terrain.max_radius_km`, default 3; see *Areas* below) and return the few that see lowest in some direction |
+| `bbox` | – | `south,west,north,east`: search every spot and the peaks inside this box instead of a circle (e.g. a neighbourhood). `lat`/`lon` may be left out (box centre). Centre-to-corner distance is capped by `terrain.max_radius_km` (3 km); boxes with more than `terrain.max_candidates` (1200) spots get a coarser grid (the peaks are added to it) |
+| `grid_m` | 100 | vantage grid spacing (minimum `terrain.min_grid_m`, 50; widened until `terrain.max_candidates` spots fit); the Moon's horizon is taken over the same grid |
 | `eye` | 1.8 | eye above the ground, m: ChaiTables' "typical 1.8 m for observer height" (`hgtobs = 1.8` in its code) |
 | `height` | ground + eye | observer height above sea level (point mode only), e.g. a roof or upper floor |
 | `min_km` | 1 | terrain nearer than this is ignored (the observer's own building / hilltop) |
@@ -188,7 +188,10 @@ calculator adds Earth curvature and refraction for the day's air.
 * **`floorM`.** The lowest surface the line of sight crosses out to its farthest point (a lake's own
   surface, the sea, or level ground); rays come down no lower. Using sea level everywhere instead let rays
   to the far shore of Lake Michigan pass under the lake.
-* **Areas (`radius_km`, `bbox`, `area`).** The candidates are the area's peaks, found as ChaiTables'
+* **Areas (`radius_km`, `bbox`, `area`).** The candidates are every dry spot of a 100 m grid (`grid_m`;
+  bigger areas get a coarser one, `terrain.max_candidates` spots in all) and the area's peaks. The grid finds
+  a lower spot facing a gap in the horizon, which can see the Sun first (as the Bikurei Yosef calendar notes
+  for Israel); the peaks are the summits a grid steps over. The peaks are found as ChaiTables'
   "Search for highest points" finds them in its Mosaic Search (`Maps&More/mapsearchfm.frm` in
   github.com/chaimkeller/software): the area is cut into 1 km squares from its south-west corner (the
   tool's default mosaic), the heights are read at the terrain's own spacing (1″, or the fine data's), and
@@ -196,20 +199,26 @@ calculator adds Earth curvature and refraction for the day's air.
   of a square (250 m) along its east-west or north-south line ("a valid true and unique peak": it sits on a
   slope whose top is in the next square), and of two peaks nearer than 250 m only the higher is kept. The
   area's single highest point is always kept, even when higher land just outside the area makes it a
-  slope: it is the highest place the area has. Each peak's eye is its ground + `eye` (1.8 m). Of more than
-  `terrain.max_candidates` peaks, the highest that many are searched, as the tool keeps its highest
-  "number of points". (Until `terrain.algo` 6, every spot of a 100 m grid was a candidate, with a 1.7 m
-  eye.) The peaks are then compared at 0.5° steps; the smallest set
+  slope: it is the highest place the area has. The Mosaic Search has no cap on its peaks, and none is set
+  here (a 25 km city has up to ~600 squares). Every spot's eye is its ground + `eye` (1.8 m). (Until
+  `terrain.algo` 7, the candidates were the grid alone, with a 1.7 m eye until 6.) The candidates are then
+  compared at 0.5° steps; the smallest set
   of spots that together see lowest in every direction (within 0.003°) is kept, each with the azimuth
-  ranges where it wins (`wins`), and only those are computed in full. The calculator then traces each
+  ranges where it wins (`wins`), and only those are computed in full. The set is chosen twice, among the grid
+  alone and among the grid and the peaks, and both are kept: a peak lowers the best horizon in some
+  directions, so one choice alone could drop a grid spot that is the better one between the 0.5° samples.
+  Kept both ways, the peaks only add spots: the earliest sunrise can only be earlier, the latest sunset only
+  later, than over the grid alone. The calculator then traces each
   winning spot whose range contains the day's sunrise direction, from its own position and height, and
-  takes the earliest sunrise (latest sunset), as ChaiTables takes the earliest among the vantage points in
+  takes the earliest sunrise (latest sunset). For Brooklyn, the 0.8 km vantage set (100 m grid) agrees
+  with a brute-force search over a 49-spot grid to within ±5 s. This is as ChaiTables takes the earliest
+  among the vantage points in
   its circle of influence. ChaiTables' circle (8 km around the person by default) is not copied: the
   area is the official one the person is in, the same for everyone in it.
 
 The response's `terrain.algo` numbers these versions of the method: 3 added `alternates` and `floorM`, 4
 the widened directions and the crest refinement, 5 `groundM` and the base level's candidates, 6 the
-peaks as vantage spots and the 1.8 m eye.
+peaks as vantage spots and the 1.8 m eye, 7 the grid and the peaks together.
 
 ### Caching, slow first answers and worker processes
 
@@ -505,8 +514,8 @@ curl 'http://127.0.0.1:8787/v1/horizon?lat=40.609283058016736&lon=-73.9682888186
 #               "polygons": [[[lon, lat, lon, lat, ...], [hole ...]], ...]}
 ```
 
-A big area has more squares, hence more peaks: a 25 km city has up to ~600, and of more than
-`terrain.max_candidates` the highest that many are searched.
+Big areas get a coarser grid (`terrain.max_candidates` spots in all), so a 25 km city is searched on a ~1 km
+grid, and its peaks (up to one per 1 km square) are added to it.
 
 The areas come from `areas.sqlite`, built by `build_areas.py` from official boundaries alone - every country,
 every unit, no list of places:

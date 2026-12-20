@@ -103,8 +103,7 @@ def run(tmp: Path):
     check(len(stored()) == 2, "from one computation (one more file)")
 
     print("3. cached answers while two vantage searches run")
-    # with the moon: its grid of every spot keeps each search busy (the sun's are only the area's peaks)
-    areas = [base + f"lat={lat}&lon={lon}&radius_km=1.5&grid_m=50&moon=1" for lat, lon in ((31.45, 35.55), (31.6, 35.4))]
+    areas = [base + f"lat={lat}&lon={lon}&radius_km=1.5&grid_m=50" for lat, lon in ((31.45, 35.55), (31.6, 35.4))]
     t0 = time.monotonic()
     for u in areas:
         st, body, _ = get(u)
@@ -127,7 +126,7 @@ def run(tmp: Path):
 
     if hasattr(signal, "SIGKILL"):
         print("4. a worker that dies")
-        url = base + "lat=31.4&lon=35.6&radius_km=1.5&grid_m=50&moon=1"   # long enough to be killed during
+        url = base + "lat=31.4&lon=35.6&radius_km=1.5&grid_m=50"
         st, body, _ = get(url)
         check(st == 503 and body.get("computing"), "a search started")
         time.sleep(0.5)
