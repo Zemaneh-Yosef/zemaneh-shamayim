@@ -80,6 +80,7 @@ DEFAULT_CONFIG = {
         "eye_m": 1.8,             # eye above the ground when no height is given (terrain.EYE_M: ChaiTables' 1.8 m)
         "min_km": 1.0,            # terrain nearer than this is the observer's own surroundings
         "max_km": 150.0,
+        "sea_level": "",          # measured sea-height grid (terrain/sea.py), relative to data_dir; "": sea is 0
         "max_radius_km": 3.0,     # largest vantage radius (or bbox centre-to-corner) a request may ask for
         "max_area_radius_km": 30.0,  # largest official area (area=auto) the server will search
                                   # (bigger areas get a coarser grid: max_candidates spots in all, plus the peaks)

@@ -61,6 +61,7 @@
     "eye_m": 1.8,
     "min_km": 1.0,
     "max_km": 150.0,
+    "sea_level": "",
     "max_radius_km": 3.0,
     "max_area_radius_km": 30.0,
     "min_grid_m": 50.0,

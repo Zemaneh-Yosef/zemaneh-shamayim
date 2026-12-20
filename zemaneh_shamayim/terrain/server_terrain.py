@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 
 from zemaneh_shamayim.terrain import dem_layers
+from zemaneh_shamayim.terrain import sea
 from zemaneh_shamayim.terrain import terrain
 from zemaneh_shamayim.terrain import terrain_base
 
@@ -41,6 +42,11 @@ class ServerTerrain:
         self.dem_sources = [s["name"] for s in dem_layers.enabled_sources(t.get("layers"))]
         # the base level (terrain_base.py): its settings, and the layer sources that aren't bare earth
         self.base = terrain_base.settings(t.get("base"))
+        # the measured sea level heights are counted from (sea.py); a configured file that can't be read is an error
+        self.sea = None
+        if t.get("sea_level"):
+            self.sea = sea.SeaLevel(Path(cfg["data_dir"]) / t["sea_level"])
+            self.base["sea"] = self.sea.signature
         self.surface_sources = {s["name"] for s in dem_layers.enabled_sources(t.get("layers")) if s.get("bare_earth") is False}
         self.layers_out = Path(layers_dir) if layers_dir else dem_layers.layers_dir(cfg)
         builder = None
@@ -54,6 +60,7 @@ class ServerTerrain:
             log.info("bare-earth layers %s (%s): %s", self.dem, self.layers_out, ", ".join(self.dem_sources))
         self.tiles = terrain.Tiles(self.folder, self.url, user_agent=self.user_agent,
                                    layered_dir=self.layers_out, builder=builder)
+        self.tiles.sea = self.sea
         self.base_store = data / "base-surfaces"       # the base level's built surfaces (terrain_base.py)
         # finer terrain for the near range (terrain.fine), e.g. USGS 3DEP 1/3"
         fine_cfg = cfg if builds else {**cfg, "terrain": {**t, "fine": {**(t.get("fine") or {}), "auto_build": False}}}

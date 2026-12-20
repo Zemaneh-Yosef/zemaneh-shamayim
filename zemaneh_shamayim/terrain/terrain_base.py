@@ -55,7 +55,7 @@ from pathlib import Path
 
 import numpy as np
 
-from zemaneh_shamayim.terrain import terrain
+from zemaneh_shamayim.terrain import sea, terrain
 
 VERSION = 3                        # bump when the surface or the candidates change for the same settings
 # Where the settings below come from, as recalled by the session that wrote them (commit cc26571). None is from a
@@ -112,6 +112,8 @@ def signature(s: dict) -> str:
     key = {"v": VERSION, "grid": GRID_KM, "anchor": ANCHOR_CELLS, "width": s["width_km"], "fill": s["fill_km"],
            "check": s["check_km"], "flag": s["flag_s"], "bare": s["max_non_bare"], "over": s["overrides"],
            "dep": [d["bbox"] for d in s["depressions"]]}
+    if s.get("sea"):                                      # the measured sea level's file (sea.py)
+        key["sea"] = s["sea"]
     return hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:10]
 
 
@@ -321,6 +323,7 @@ class Surface:
         self.lat0, self.lon0 = row * dlat, col * dlon
         self.width_km = float(width_km or s["width_km"])
         n = 2 * half_cells(self.width_km, s) + 1
+        tiles = getattr(tiles, "raw", tiles)              # the node's own sea level, not the asking place's
         self.k = (np.arange(n) - n // 2) * GRID_KM
         la = self.lat0 + self.k[:, None] / 111.19 + 0 * self.k[None, :]
         lo = self.lon0 + 0 * self.k[:, None] + self.k[None, :] / self.kx
@@ -328,6 +331,9 @@ class Surface:
             H = np.asarray(tiles.heights(la, lo), dtype=float)
         else:                                              # shared with the neighbouring surfaces
             H = samples.heights(band, row - n // 2, col - n // 2, n)
+        level = getattr(tiles, "sea", None)
+        if level is not None:                             # counted from the sea at the node (sea.py)
+            H = sea.relative(H, level.at(self.lat0, self.lon0))
         H = sea_level(H, la, lo, s["depressions"]).astype(np.float32)   # half the memory, twice the speed
         self.status, self.reason = "ok", None
         if non_bare is not None:

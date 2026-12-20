@@ -599,6 +599,7 @@ class Horizons:
         self.dem, self.dem_sources, self.base = st.dem, st.dem_sources, st.base
         self.surface_sources, self.layers_out, self.base_store = st.surface_sources, st.layers_out, st.base_store
         self.tiles, self.fine = st.tiles, st.fine
+        self.sea = st.sea and st.sea.signature
         self.dir = data / "horizons"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.tiles_folder = folder
@@ -756,7 +757,8 @@ class Horizons:
         p = self.params(q, max_bbox_km)
         return {"fine": self.fine_version(p), "layers": self.layers_version(p), "algo": terrain.ALGO_VERSION,
                 "base": terrain_base.signature(self.base),
-                **({"datum": "EGM2008"} if self.dem else {})}      # the merged tiles' vertical datum
+                **({"datum": "EGM2008"} if self.dem else {}),      # the merged tiles' vertical datum
+                **({"sea": self.sea} if self.sea else {})}         # heights count from this measured sea level
 
     def base_revs(self, tiles) -> str:
         return self.st.base_revs(tiles)
@@ -1036,6 +1038,8 @@ class Horizons:
         if terrain.ALGO_VERSION != 1:
             key_src["algo"] = terrain.ALGO_VERSION
         key_src["base"] = terrain_base.signature(self.base)
+        if self.sea:
+            key_src["sea"] = self.sea
         key = hashlib.sha1(json.dumps(key_src, sort_keys=True).encode()).hexdigest()[:20]
         return self.dir / f"{key}.json.gz", layers_v, fine_v, partial
 
@@ -1149,6 +1153,8 @@ class Horizons:
             if terrain.ALGO_VERSION != 1:
                 res.setdefault("terrain", {})["algo"] = terrain.ALGO_VERSION
             res.setdefault("terrain", {})["base"] = terrain_base.signature(self.base)
+            if self.sea:
+                res["terrain"]["sea"] = self.sea
             body = gzip.compress(json.dumps(res, separators=(",", ":")).encode(), GZIP_LEVEL)
             if partial:
                 return body                  # a chunk failed to build: not kept, so the next request retries

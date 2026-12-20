@@ -61,6 +61,7 @@ from pathlib import Path
 import numpy as np
 
 from zemaneh_shamayim.common import load_npy
+from zemaneh_shamayim.terrain import sea
 
 log = logging.getLogger("terrain")
 
@@ -101,6 +102,9 @@ REFF = R_EARTH / (1 - K_SELECT)
 # near New York, against every 0.01, the highest point offered is within 0.16' (3.0 points a direction). Five
 # values (-0.2, 0, 0.3, 0.6, 0.9, to version 6) were up to 1.2' too low.
 K_ALTERNATES = tuple(round(-0.2 + 0.05 * i, 2) for i in range(23))
+# the alternates whose highest steps are also sampled finely (REFINE_PEAKS): the crests a few of them pick are
+# those the ones between pick too
+K_REFINE = K_ALTERNATES[::2]
 SKADI = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz"
 
 # Called as f(kind, seconds) after each piece of terrain is fetched or built: "skadi" (a 1" tile downloaded),
@@ -588,7 +592,8 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
             peak[:, 1:-1] = np.where(inner, ang[:, 1:-1], -np.inf)
             peak[:, 0], peak[:, -1] = ang[:, 0], ang[:, -1]
             top = np.argsort(-peak, axis=1)[:, :REFINE_PEAKS]
-            centres = [top] + [np.argmax(rise - ds[None, :] * ((1 - kc) / (2 * R_EARTH)), axis=1)[:, None] for kc in kcs]
+            centres = [top] + [np.argmax(rise - ds[None, :] * ((1 - kc) / (2 * R_EARTH)), axis=1)[:, None]
+                               for kc in (K_REFINE if alternates else ())]
             centres = np.sort(np.concatenate(centres, axis=1), axis=1)     # (rows, windows)
             # many coefficients share a highest step: sample each window once (rows with fewer repeat their last)
             first = np.ones(centres.shape, bool)
@@ -611,24 +616,51 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
         else:
             dr = Hr = rise_r = None
 
-        def pick(coef_term):
-            """(angle, distance, height) of the highest point under this curvature term, coarse and refined."""
-            v = rise - ds[None, :] * coef_term
+        def pick(coef_term, sub=rows):
+            """(angle, distance, height) of the highest point under this curvature term, coarse and refined,
+            for the directions `sub` of the chunk."""
+            v = (rise if sub is rows else rise[sub]) - ds[None, :] * coef_term
             k = np.argmax(v, axis=1)
-            val, d, h = v[rows, k], ds[k], H[rows, k]
+            at = np.arange(len(sub))
+            val, d, h = v[at, k], ds[k], H[sub, k]
             if dr is not None:
-                vr = rise_r - dr * coef_term
+                vr = (rise_r if sub is rows else rise_r[sub]) - (dr if sub is rows else dr[sub]) * coef_term
                 kr = np.argmax(vr, axis=1)
-                better = vr[rows, kr] > val
-                val = np.where(better, vr[rows, kr], val)
-                d = np.where(better, dr[rows, kr], d)
-                h = np.where(better, Hr[rows, kr], h)
+                better = vr[at, kr] > val
+                val = np.where(better, vr[at, kr], val)
+                d = np.where(better, dr[sub, kr], d)
+                h = np.where(better, Hr[sub, kr], h)
             return val, d, h
+
+        def every_alternate():
+            """(distance, height) of the highest point for every coefficient in kcs: arrays (len(kcs), directions).
+            The winner's distance never falls as k rises, so where two coefficients share it, so do all between
+            them: halve the range only where they differ."""
+            da, ha = np.empty((len(kcs), len(a))), np.empty((len(kcs), len(a)))
+
+            def at(i, sub):
+                _, da[i, sub], ha[i, sub] = pick((1 - kcs[i]) / (2 * R_EARTH), sub if len(sub) < len(a) else rows)
+
+            def between(i, j, sub):
+                same = da[i, sub] == da[j, sub]
+                flat = sub[same]
+                da[i + 1:j, flat], ha[i + 1:j, flat] = da[i, flat], ha[i, flat]
+                sub = sub[~same]
+                if j - i < 2 or not len(sub):
+                    return
+                m = (i + j) // 2
+                at(m, sub)
+                between(i, m, sub)
+                between(m, j, sub)
+
+            at(0, rows)
+            at(len(kcs) - 1, rows)
+            between(0, len(kcs) - 1, rows)
+            return da, ha
 
         best_a[s:s + chunk], best_d[s:s + chunk], best_h[s:s + chunk] = pick(1 / (2 * REFF))
         if alternates:
-            for kc in kcs:
-                _, da, ha = pick((1 - kc) / (2 * R_EARTH))
+            for da, ha in zip(*every_alternate()):
                 for r in range(len(a)):
                     d0 = best_d[s + r]
                     # the same crest as the main point (within two steps of it) is no alternative, nor is a point at
@@ -985,6 +1017,7 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
     if moon:                                     # only when asked, so the sun-only output is unchanged
         params["moon"] = True
         params["moonPercentile"] = moon_percentile
+    tiles = sea.view(tiles, lat, lon)                 # heights counted from the measured sea, where there is one
     if radius_km <= 0 and bbox is None:
         fl = surface_floor(tiles.ground(lat, lon))
         h_obs = height if height is not None else max(tiles.ground(lat, lon), fl) + eye
@@ -1047,6 +1080,7 @@ def base_point(tiles: Tiles, lat: float, lon: float, *, height: float, base: dic
     the Sun rises in the east (azimuth 0 to 180 deg) and sets in the west (180 to 360) whatever the date, the
     latitude or the air, so no range here depends on the year's declinations, the refraction or a margin."""
     from zemaneh_shamayim.terrain import terrain_base
+    tiles = sea.view(tiles, lat, lon)
     raw = tiles.ground(lat, lon)
     floor = surface_floor(raw)
     n = int(round(180.0 / terrain_base.AZ_STEP))

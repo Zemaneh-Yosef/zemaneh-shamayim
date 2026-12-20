@@ -131,6 +131,8 @@ def terrain_state(horizons) -> str:
         revs = {f.stem: f.read_text().strip() for f in sorted(Path(horizons.layers_out).glob("*.rev"))}
     blob = {"layers": horizons.dem, "fine": horizons.fine and horizons.fine["sig"], "algo": terrain.ALGO_VERSION,
             "fine_v": dem_layers.FINE_VERSION, "revs": revs}
+    if getattr(horizons, "sea", None):
+        blob["sea"] = horizons.sea             # the measured sea level heights count from (terrain/sea.py)
     base = getattr(horizons, "base", None)     # the base level's settings: its candidates are in every horizon
     if base is not None:
         blob["base"] = terrain_base.signature(base)

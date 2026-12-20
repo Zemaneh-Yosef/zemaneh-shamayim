@@ -422,6 +422,24 @@ tiles that reach it fail to build (also for an `"if_unavailable": "skip"` source
 * EGM2008's zero is not local mean sea level. At New York the sea stands about 0.44 m below it (NAVD88's zero
   is within 0.06 m of the sea there); at San Francisco about 0.08 m above it (NAVD88's is 0.97 m below).
 
+**The measured sea** (`terrain.sea_level`, [`sea.py`](../zemaneh_shamayim/terrain/sea.py)). With it set, a
+horizon and its base level count every height from the local mean sea level: EGM2008 height minus the sea's
+height there, the sea itself staying 0. So the website's sea horizon (at 0 m) is the real one, and a height
+typed in as "above sea level" is on the same footing. The sea's height comes from AVISO's mean dynamic
+topography, plus a constant computed from their mean sea surface and the geoid: a median 0.09 m from 152 US
+tide gauges, against 0.18 m taking the sea as EGM2008's zero. The effect on a time is small: about 1-2 s for
+an observer at shore level, less higher up.
+
+Build the file once from the two AVISO grids (free registration), into the data folder, then set
+`"sea_level": "sea-level.tif"` under `terrain`:
+
+```sh
+venv/bin/python -m zemaneh_shamayim.terrain.sea --mdt mdt_hybrid_cnes_cls22_cmems2020_global.nc \
+    --mss mss_hybrid2023_SIO_CNES-CLS_DTU_Ewgs84.nc --out data/sea-level.tif
+```
+
+Changing it recomputes the stored horizons (`sea` in their key and in `/v1/terrain-version`).
+
 The shift is computed every 0.0025° and interpolated (within 1 cm of computing each pixel: tests/test_datum.py).
 
 With `auto_build: true` (and rasterio installed) missing tiles are built during the first request that

@@ -737,6 +737,7 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_ensemble.py` | the representative variations (weights, mean, the modes' spread), the `gfs-moments` store, and GEFS members from `fetch_gefs.py` on synthetic files |
 | `test_weather_guard.py` | the guardrails: record extremes kept, impossible values (units mixed up, a land fraction of 7, levels out of order) refused, a refused run leaving the previous one serving, a run that jumps away from the serving one held back and an ordinary update published |
 | `test_datum.py` (rasterio, pyproj, PROJ's geoid grids or network) | every source converted to EGM2008: NAVD88 at Denver, EGM2008 sources untouched, the sea left at 0, a missing `vertical_crs` or grid failing the build, interpolation within 1 cm |
+| `test_sea.py` (rasterio) | heights counted from a measured sea level: land shifted, the sea kept at 0, typed heights untouched, the base surface and its signature, the grid filled and read across the date line |
 | `test_dem_layers.py` (rasterio, pyproj) | merged bare-earth tiles (priority per pixel, reprojection from the Israeli grid, open sea, aborting on unreadable sources), tile revisions on rebuilds, `max_valid` (a DeltaDTM-like 30 m clip plateau falls through to FABDEM, with nothing blended in at the cut), and a missing local mirror skipped |
 | `test_dem_fallback.py` (rasterio) | FABDEM read from a remote zip (a local HTTP server stands in for Bristol's), a missing file told apart from an outage, provisional tiles kept and retried after the hour (also when read through terrain.Tiles, as the server does), ALOS masked by land cover (forest falls through to the plain tiles), `.plain` markers where no source has data, and `slim` |
 | `test_fine_terrain.py` (rasterio) | near-range fine terrain on a synthetic 1/3″ source (a narrow ridge the 1″ tiles miss, the max_km cut-off, chunks and markers), per-place versions and cache keys |
@@ -811,7 +812,11 @@ attribution.
   RGE ALTI (Licence Ouverte Etalab 2.0; "IGN - RGE ALTI"). Where enabled: DeltaDTM v1.1 (Pronk, M. et al.
   2024, DeltaDTM: a global coastal digital terrain model, Scientific Data 11, 273; Deltares, via
   4TU.ResearchData; CC BY 4.0), and the Jerusalem 10 m DTM from Chaim Keller's software
-  (https://www.chaitables.com, https://github.com/chaimkeller/software).
+  (https://www.chaitables.com, https://github.com/chaimkeller/software). Where `terrain.sea_level` is set,
+  the measured sea: AVISO's MDT CNES-CLS22 CMEMS2020 (doi:10.24400/527896/a01-2024.010) and Hybrid 2023 mean
+  sea surface (doi:10.24400/527896/a01-2024.002), licensed by CNES
+  ([licence](https://www.aviso.altimetry.fr/fileadmin/documents/data/License_Aviso.pdf)); modified here (a
+  constant added, gaps filled from the nearest sea).
 * **Light pollution:** Falchi, F. et al. (2016), Supplement to: The New World Atlas of Artificial Night Sky
   Brightness, GFZ Data Services, doi:10.5880/GFZ.1.4.2016.001 (CC BY-NC 4.0, non-commercial only), via the
   tiles in [astertaylor/halakhic_calc](https://github.com/astertaylor/halakhic_calc); growth of skyglow:
