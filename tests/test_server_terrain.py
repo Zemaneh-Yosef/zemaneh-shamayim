@@ -63,8 +63,8 @@ def test_plain(tmp: Path):
 def test_layers_dir(tmp: Path):
     """A merged-tiles folder given directly: markers and the per-tile source shares decide non_bare."""
     layers = {"dir": str(tmp / "layers"), "sources": [
-        {"name": "lidar", "paths": ["/none"]},
-        {"name": "dsm", "paths": ["/none"], "bare_earth": False}]}
+        {"name": "lidar", "vertical_crs": "EPSG:3855", "paths": ["/none"]},
+        {"name": "dsm", "vertical_crs": "EPSG:3855", "paths": ["/none"], "bare_earth": False}]}
     cfg = config(tmp, layers)
     out = tmp / "layers" / dem_layers.signature(layers)
     try:

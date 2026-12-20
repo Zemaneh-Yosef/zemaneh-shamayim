@@ -33,6 +33,8 @@ sys.path.insert(0, str(HERE.parent))
 from zemaneh_shamayim.terrain import dem_layers  # noqa: E402
 from zemaneh_shamayim.terrain import terrain  # noqa: E402
 
+dem_layers.BASE_VERTICAL = "EPSG:3855"   # no geoid grids needed here; test_datum.py covers the conversion
+
 SEA_LAT = 31.9
 FOREST_LON = 35.7
 RES = 600                                   # 6" sources: small files, same bilinear result on linear heights
@@ -155,9 +157,9 @@ def main():
         geotiff(tmp / "wc" / "N30E033.tif", 30, 33, wc, dtype="uint8", nodata=0, size=3)
 
         layers = {"dir": str(tmp / "layers"), "auto_build": True, "sources": [
-            {"name": "fabdem", "if_unavailable": "skip",
+            {"name": "fabdem", "vertical_crs": "EPSG:3855", "if_unavailable": "skip",
              "paths": ["/vsizip//vsicurl/" + srv.url("{name10}-{name10_end}_FABDEM_V1-2.zip/{name}_FABDEM_V1-2.tif")]},
-            {"name": "alos", "if_unavailable": "skip", "paths": [str(tmp / "alos" / "{name}.tif")],
+            {"name": "alos", "vertical_crs": "EPSG:3855", "if_unavailable": "skip", "paths": [str(tmp / "alos" / "{name}.tif")],
              "mask": {"paths": [str(tmp / "wc" / "{name3}.tif")], "exclude": [10]}},
         ]}
         cfg = {"data_dir": str(tmp), "terrain": {"tiles_dir": str(tiles_dir), "tiles_url": "", "layers": layers,

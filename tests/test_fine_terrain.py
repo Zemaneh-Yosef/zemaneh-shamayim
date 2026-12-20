@@ -62,7 +62,7 @@ def main():
         tmp = Path(d)
         tiles_dir = write_sources(tmp)
         fine_cfg = {"max_km": 10.0, "step_arcsec": 1 / 3, "auto_build": True,
-                    "sources": [{"name": "fine", "paths": [str(tmp / "fine.tif")]}]}
+                    "sources": [{"name": "fine", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "fine.tif")]}]}
         cfg = {"data_dir": str(tmp), "terrain": {"fine": fine_cfg}}
         tiles = terrain.Tiles(tiles_dir, None)
 

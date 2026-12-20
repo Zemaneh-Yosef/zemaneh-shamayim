@@ -29,8 +29,10 @@ on. Usage:
 Without terrain.layers sources, `build` downloads the plain 1" tiles a horizon there needs instead (what the
 server uses then), so a place's first horizon doesn't wait for them either.
 
-Vertical datums differ slightly between sources (NAVD88, CGVD2013, EGM2008, EGM96); the differences
-are well under a metre in these regions and are not corrected.
+Every source is converted to the EGM2008 vertical datum before merging (datum.py), so each needs a
+"vertical_crs" (an EPSG code); sources on NAD83 are also moved to WGS84 horizontally. A source without one,
+or without its geoid grid, fails the tile build. The plain tiles used as the last fallback are EGM96 and are
+converted the same way. Exact zeros stay zeros: they are how sources write the sea, which is at 0.
 """
 from __future__ import annotations
 
@@ -54,13 +56,14 @@ from pathlib import Path
 import numpy as np
 
 from zemaneh_shamayim.common import ROOT, load_config, load_npy
-from zemaneh_shamayim.terrain import terrain
+from zemaneh_shamayim.terrain import datum, terrain
 
 log = logging.getLogger("dem_layers")
 
 N = 3601                    # samples per side, as in 1 arc-second .hgt (edges shared with neighbours)
 STEP = 1.0 / 3600.0
-LAYERS_VERSION = 1          # bump if the tile format or the merge rule changes
+LAYERS_VERSION = 2          # bump if the tile format or the merge rule changes
+BASE_VERTICAL = "EPSG:5773"  # the plain (skadi) tiles outside the US are SRTM: EGM96
 RETRY_S = 3600              # a tile built without an unreachable source is rebuilt after this long
 MAX_PARALLEL_BUILDS = 3     # tiles (and, apart, fine chunks) one process builds at once: each holds ~200 MB
 
@@ -69,6 +72,11 @@ class SourceError(RuntimeError):
     """A source that should have data couldn't be read (network, corrupt file, bad config). The tile is
     then NOT saved - a tile quietly built from the next-best source would be kept for good - and the
     server uses its plain tiles for it until a later build succeeds."""
+
+
+class DatumError(SourceError):
+    """A source's heights can't be converted to EGM2008 (no "vertical_crs", a geoid grid missing). Never
+    skipped, whatever its "if_unavailable": unconverted heights must not be merged."""
 
 
 def _is_missing(err: Exception) -> bool:
@@ -207,6 +215,11 @@ class Builder:
     def __init__(self, cfg_layers: dict, out_dir: Path, base_tiles: "terrain.Tiles | None"):
         import rasterio                                    # noqa: F401  (fail early if missing)
         self.sources = enabled_sources(cfg_layers)
+        for s in self.sources:                             # said at startup; the builds themselves then fail
+            try:
+                datum.parse(s.get("vertical_crs"))
+            except datum.DatumShiftError as e:
+                log.error("source %s: %s: no tile that reaches it can be built", s["name"], e)
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.base = base_tiles
@@ -318,13 +331,22 @@ class Builder:
         return a, {"src_transform": ds.window_transform(win), "src_crs": ds.crs, "src_nodata": np.nan}
 
     # -- building -----------------------------------------------------------------------------------------
-    def _read(self, src: dict, transform, n: int, bounds, label: str, tiles, resampling) -> np.ndarray:
-        """One source on the n x n grid: float32, NaN where it has no data (its files' nodata, or no file)."""
+    def _read(self, src: dict, transform, n: int, bounds, label: str, tiles, resampling,
+              heights: bool = True) -> np.ndarray:
+        """One source on the n x n grid: float32, NaN where it has no data (its files' nodata, or no file).
+        With `heights`, converted to EGM2008 (not for a mask's classes); NaN also outside the geoid grids of
+        its vertical datum, where the next source takes over."""
         import rasterio
         from rasterio.warp import reproject
 
         west, south, east, north = bounds
         out = np.full((n, n), np.nan, dtype=np.float32)
+        codes = shift = None
+        if heights:
+            try:
+                codes = datum.parse(src.get("vertical_crs"))
+            except datum.DatumShiftError as e:
+                raise DatumError(f"source {src['name']}: {e}") from e
         with self._static(src) as kept:
             opened = list(kept)
             try:
@@ -341,12 +363,25 @@ class Builder:
                                 continue
                         else:
                             source, extra = rasterio.band(ds, 1), {"src_nodata": ds.nodata}
-                        reproject(source=source, destination=tmp, dst_transform=transform, dst_crs="EPSG:4326",
+                        dst_transform, dst_crs = transform, "EPSG:4326"
+                        frame = datum.source_frame(ds.crs) if heights else None
+                        if frame:                           # NAD83: the grid's points in that frame
+                            dlon, dlat = datum.frame_offset(frame[0], (west + east) / 2, (south + north) / 2)
+                            dst_transform = type(transform).translation(dlon, dlat) * transform
+                            dst_crs = frame[1]
+                        reproject(source=source, destination=tmp, dst_transform=dst_transform, dst_crs=dst_crs,
                                   dst_nodata=np.nan, resampling=resampling, **extra)
                     except Exception as e:
                         raise SourceError(f"source {src['name']}: reading {ds.name} for {label} failed: {e}") from e
                     take = np.isnan(out) & np.isfinite(tmp)
                     out[take] = tmp[take]
+                if heights and np.isfinite(out).any():
+                    try:
+                        shift = datum.shift_grid(codes, transform, n)
+                    except datum.DatumShiftError as e:
+                        raise DatumError(f"source {src['name']}: {e}") from e
+                    if shift is not None:
+                        out = np.where(out == 0, out, out + shift)
             finally:
                 for ds in opened[len(kept):]:                  # per-tile files are not reused
                     ds.close()
@@ -381,11 +416,11 @@ class Builder:
                     mask = src.get("mask")
                     if mask and np.isfinite(tmp).any():
                         m = self._read({"name": f"{src['name']} (mask)", "paths": mask["paths"]}, transform, n,
-                                       bounds, label, tiles, Resampling.mode)
+                                       bounds, label, tiles, Resampling.mode, heights=False)
                         tmp[np.isin(m, [float(c) for c in mask.get("exclude", [])])] = np.nan
                 except SourceError as e:
                     _forget_failures()
-                    if skipped is None or src.get("if_unavailable") != "skip":
+                    if skipped is None or src.get("if_unavailable") != "skip" or isinstance(e, DatumError):
                         raise
                     log.warning("%s: leaving out %s for now (%s)", label, src["name"], e)
                     skipped.append(src["name"])
@@ -464,6 +499,14 @@ class Builder:
             base = self.base.tile(lat_i, lon_i) if self.base is not None else None
             if base is not None and base.shape == dst.shape:
                 dst[rest] = base[rest]
+                if (dst[rest] > 0).any():                  # land from the plain tile: EGM96 -> EGM2008
+                    try:
+                        shift = datum.shift_grid(datum.parse(BASE_VERTICAL), transform, N)
+                    except datum.DatumShiftError as e:
+                        raise DatumError(f"the plain tiles: {e}") from e
+                    if shift is not None:
+                        land = rest & (dst != 0) & np.isfinite(shift)
+                        dst[land] += shift[land]
                 stats["skadi (fallback)"] = float(rest.sum()) / dst.size
             else:                                          # no tile anywhere: open sea
                 dst[rest] = 0.0
@@ -489,8 +532,8 @@ class Builder:
             self._bump_rev(lat_i, lon_i, old is not None and old != "sea")
             log.info("%s is open sea", name)
             return None
-        if set(stats) == {"skadi (fallback)"}:            # no source has data here (e.g. open sea where the
-            plain.write_text("")                           # plain tile has depths): a marker, not a 52 MB copy
+        if set(stats) == {"skadi (fallback)"} and not (dst > 0).any():  # no source has data, no land (e.g. sea
+            plain.write_text("")                           # where the plain tile has depths): a marker, not a copy
             for x in (f, sea, f.with_suffix(".json")):     # of the plain tile, which is then read instead
                 x.unlink(missing_ok=True)
             self._bump_rev(lat_i, lon_i, old is not None and old != "plain"
@@ -567,7 +610,7 @@ def tile_fields(lat_i: int, lon_i: int) -> dict:
 # Fine near-range terrain (terrain.fine): a finer grid for the terrain close to the observer
 # ------------------------------------------------------------------------------------------------------------
 FINE_CHUNK_DEG = 0.1        # fine data is kept in 0.1 x 0.1 degree chunks (1081 x 1081 at 1/3")
-FINE_VERSION = 1
+FINE_VERSION = 2
 
 
 def fine_signature(cfg_fine: dict | None) -> str | None:
@@ -580,10 +623,10 @@ def fine_signature(cfg_fine: dict | None) -> str | None:
 
 
 def _source_key(s: dict) -> list:
-    """What of a source goes into a signature: name and paths, and its open options, mask and max_valid when it
+    """What of a source goes into a signature: name, paths and vertical datum, and its open options, mask and max_valid when it
     has them (so sources without them keep the signature they had). Not if_unavailable: it doesn't change the
     heights of a finished tile."""
-    return ([s["name"], s["paths"]] + ([s["open_options"]] if s.get("open_options") else [])
+    return ([s["name"], s["paths"], {"vertical_crs": s.get("vertical_crs"), "to": "EPSG:3855"}] + ([s["open_options"]] if s.get("open_options") else [])
             + ([{"mask": s["mask"]}] if s.get("mask") else [])
             + ([{"max_valid": s["max_valid"]}] if s.get("max_valid") is not None else []))
 
@@ -698,7 +741,7 @@ class FineTiles:
             # the 1x1 degree files around the chunk: its edge samples can lie in a neighbour's
             dst, stats = self.builder.merge(transform, self.n, bounds, self.chunk_name(k),
                                             tiles_in(lat0 - st, lon0 - st, top + st, lon0 + FINE_CHUNK_DEG + st))
-        except SourceError as e:
+        except SourceError as e:                           # DatumError too
             self.failed[k] = time.time()
             try:
                 f.with_suffix(".failed").write_text("")

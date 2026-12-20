@@ -88,18 +88,21 @@
       "sources": [
         {
           "name": "usgs-3dep-1arcsec",
+          "vertical_crs": "EPSG:5703",
           "paths": [
             "/vsicurl/https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1/TIFF/current/{ns}{lat_top:02d}{ew}{lon_left:03d}/USGS_1_{ns}{lat_top:02d}{ew}{lon_left:03d}.tif"
           ]
         },
         {
           "name": "nrcan-mrdem-30-dtm",
+          "vertical_crs": "EPSG:6647",
           "paths": [
             "/vsicurl/https://canelevation-dem.s3.ca-central-1.amazonaws.com/mrdem-30/mrdem-30-dtm.vrt"
           ]
         },
         {
           "name": "jerusalem-dtm-10m",
+          "vertical_crs": "EPSG:3855",
           "enabled": false,
           "paths": [
             "/var/lib/zmanim-sky/israel-dtm/jerusalem_dtm_10m.tif"
@@ -107,6 +110,7 @@
         },
         {
           "name": "israel-dtm",
+          "vertical_crs": "EPSG:3855",
           "enabled": false,
           "paths": [
             "/var/lib/zmanim-sky/israel-dtm/israel_dtm.tif"
@@ -114,6 +118,7 @@
         },
         {
           "name": "deltadtm-v1-1",
+          "vertical_crs": "EPSG:3855",
           "enabled": false,
           "max_valid": 20,
           "paths": [
@@ -122,6 +127,7 @@
         },
         {
           "name": "fabdem-v1-2",
+          "vertical_crs": "EPSG:3855",
           "if_unavailable": "skip",
           "paths": [
             "/vsizip//vsicurl/https://data.bris.ac.uk/datasets/s5hqmjcdj8yo2ibzi9b4ew3sn/{name10}-{name10_end}_FABDEM_V1-2.zip/{name}_FABDEM_V1-2.tif"
@@ -129,6 +135,7 @@
         },
         {
           "name": "alos-aw3d30-outside-forest",
+          "vertical_crs": "EPSG:5773",
           "bare_earth": false,
           "if_unavailable": "skip",
           "min_valid": -1000,
@@ -151,6 +158,7 @@
       "sources": [
         {
           "name": "nrcan-hrdem-2m-dtm",
+          "vertical_crs": "EPSG:6647",
           "open_options": {
             "OVERVIEW_LEVEL": "0"
           },
@@ -215,12 +223,14 @@
         },
         {
           "name": "usgs-3dep-13arcsec",
+          "vertical_crs": "EPSG:5703",
           "paths": [
             "/vsicurl/https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/{ns}{lat_top:02d}{ew}{lon_left:03d}/USGS_13_{ns}{lat_top:02d}{ew}{lon_left:03d}.tif"
           ]
         },
         {
           "name": "ign-rgealti-5m",
+          "vertical_crs": ["EPSG:5720", "EPSG:5721"],
           "min_valid": -500,
           "paths": [
             "sources/ign-rgealti-5m.xml"
@@ -228,6 +238,7 @@
         },
         {
           "name": "jerusalem-dtm-10m",
+          "vertical_crs": "EPSG:3855",
           "enabled": false,
           "paths": [
             "/var/lib/zmanim-sky/israel-dtm/jerusalem_dtm_10m.tif"

@@ -752,10 +752,11 @@ class Horizons:
     def terrain_version(self, q: dict, max_bbox_km: float | None = None) -> dict:
         """/v1/terrain-version: what a horizon with this query would be made from, without computing it.
         A stored horizon whose terrain.fine.version, terrain.layers or terrain.algo (absent: 1) differs is out
-        of date."""
+        of date. "datum": the vertical datum the layered terrain's heights are in."""
         p = self.params(q, max_bbox_km)
         return {"fine": self.fine_version(p), "layers": self.layers_version(p), "algo": terrain.ALGO_VERSION,
-                "base": terrain_base.signature(self.base)}
+                "base": terrain_base.signature(self.base),
+                **({"datum": "EGM2008"} if self.dem else {})}      # the merged tiles' vertical datum
 
     def base_revs(self, tiles) -> str:
         return self.st.base_revs(tiles)

@@ -45,7 +45,7 @@ def main():
         tiles = tmp / "tiles"
         cfg = {"data_dir": str(tmp / "data"),
                "terrain": {"tiles_dir": str(tiles), "tiles_url": "", "max_km": 25.0,
-                           "layers": {"dir": str(tmp / "layers"), "sources": [{"name": "x", "paths": ["/none"]}]}}}
+                           "layers": {"dir": str(tmp / "layers"), "sources": [{"name": "x", "vertical_crs": "EPSG:3855", "paths": ["/none"]}]}}}
         sig = dem_layers.signature(cfg["terrain"]["layers"])
         out = tmp / "layers" / sig
         out.mkdir(parents=True)

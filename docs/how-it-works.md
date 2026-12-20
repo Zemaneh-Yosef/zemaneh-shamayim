@@ -391,8 +391,37 @@ forest; ASTER GDEM is worse still. CoNED's topobathymetry adds nothing for horiz
 line of sight either way), and FathomDEM is not keyless (access on request, non-commercial).
 
 The line of sight crosses borders (Jerusalem's sunrise is over Jordan), so each source only fills the
-pixels it covers and the next one fills the rest. Differences between vertical datums (NAVD88,
-CGVD2013, EGM2008, EGM96) are well under a metre here and are not corrected.
+pixels it covers and the next one fills the rest.
+
+**One vertical datum.** Every source is converted to EGM2008 before merging (datum.py), so that a border
+between two sources isn't a step and the sea, at 0 m, is measured from the same surface as the land. Each
+source (in `layers` and in `fine`) needs a `"vertical_crs"`; without one, or without its geoid grid, the
+tiles that reach it fail to build (also for an `"if_unavailable": "skip"` source) and the plain tiles are used.
+
+| `vertical_crs` | sources | grids (besides `us_nga_egm08_25.tif`) |
+|---|---|---|
+| `EPSG:3855` (EGM2008, no shift) | FABDEM, DeltaDTM, FathomDEM, the Israeli DTMs (below) | none |
+| `EPSG:5703` (NAVD88) | USGS 3DEP | `us_noaa_g2018u0.tif`, `us_noaa_g2012ba0.tif` (Alaska) |
+| `EPSG:6647` (CGVD2013) | NRCan MRDEM and HRDEM | `ca_nrc_CGG2013n83.tif` |
+| `["EPSG:5720", "EPSG:5721"]` (NGF-IGN69, IGN78) | IGN RGE ALTI, mainland and Corsica | `fr_ign_RAF20.tif`, `fr_ign_RAC23.tif` |
+| `EPSG:5773` (EGM96) | ALOS; the plain tiles used where no source has data | `us_nga_egm96_15.tif` |
+
+* NAD83 sources (3DEP, NRCan) are also moved to WGS84 horizontally (about 1-1.5 m).
+* The steps are written out (geoid grid, then NAD83 to ITRF2014, then EGM2008) rather than left to
+  `Transformer.from_crs(<compound CRS>, "EPSG:4326+3855")`: PROJ takes NAD83 for WGS84 there (about 0.9 m of
+  height in Colorado, 1.1 m in Quebec), and outside a geoid grid's declared area it applies a "ballpark"
+  shift of zero, even with `only_best=True`.
+* Where a source's geoid grid doesn't reach (NAVD88: Hawaii, Puerto Rico, Mexico south of 24°N, Canada north
+  of 58°N, all of which have 3DEP files), its pixels fall through to the next source.
+* Exact zeros stay 0: that is how sources write the sea. A plain tile that no source contributes to is read
+  as it is when it has no land, else kept as a converted copy.
+* Israel's national height datum has no EPSG code and no PROJ grid. The Israeli DTMs are declared
+  `EPSG:3855`, so their heights are **not** converted (Keller's DTM is within a few decimetres of ICESat-2,
+  above).
+* EGM2008's zero is not local mean sea level. At New York the sea stands about 0.44 m below it (NAVD88's zero
+  is within 0.06 m of the sea there); at San Francisco about 0.08 m above it (NAVD88's is 0.97 m below).
+
+The shift is computed every 0.0025° and interpolated (within 1 cm of computing each pixel: tests/test_datum.py).
 
 With `auto_build: true` (and rasterio installed) missing tiles are built during the first request that
 needs them. Without rasterio, only prebuilt tiles are used and everything else falls back to the default
@@ -476,7 +505,8 @@ of rebuilt tiles within `max_km`) and, where fine data covers it, `terrain.fine.
 sources' signature; with `-partial` added while a chunk there failed to build, and then not cached, so the
 next request tries again), as `"terrain": {"layers": <version>, "sources": [...], "fine": {"signature", "version",
 "withinKm", "sources"}}`. Both versions are part of its cache key. `GET /v1/terrain-version` takes the same query as
-`/v1/horizon` and answers with them alone (`{"fine": ..., "layers": ...}`), without computing the horizon
+`/v1/horizon` and answers with them alone (`{"fine": ..., "layers": ...}`, and `"datum": "EGM2008"` when
+layered terrain is on), without computing the horizon
 (building the fine chunks it would read if needed). royzmanimwebsite asks it about once a day for each
 stored horizon and downloads the horizon again only when the two differ, so visitors get new terrain
 where it changed and nothing else is downloaded again.

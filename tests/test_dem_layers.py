@@ -25,6 +25,8 @@ sys.path.insert(0, str(HERE.parent))
 from zemaneh_shamayim.terrain import dem_layers  # noqa: E402
 from zemaneh_shamayim.terrain import terrain  # noqa: E402
 
+dem_layers.BASE_VERTICAL = "EPSG:3855"   # no geoid grids needed here; test_datum.py covers the conversion
+
 LAT_I, LON_I = 31, 35
 BORDER_LON = 35.5
 SEA_LAT = 31.9
@@ -137,8 +139,8 @@ def main():
         tmp = Path(d)
         tiles_dir = write_sources(tmp)
         layers = {"dir": str(tmp / "layers"), "auto_build": True, "sources": [
-            {"name": "israel-dtm", "paths": [str(tmp / "israel_dtm.tif")]},
-            {"name": "fabdem", "paths": [str(tmp / "fabdem" / "{name}_FABDEM_V1-2.tif")]},   # per-tile template
+            {"name": "israel-dtm", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "israel_dtm.tif")]},
+            {"name": "fabdem", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "fabdem" / "{name}_FABDEM_V1-2.tif")]},   # per-tile template
         ]}
         cfg = {"data_dir": str(tmp), "terrain": {"tiles_dir": str(tiles_dir), "tiles_url": "", "layers": layers,
                                                   "max_km": 150.0}}
@@ -227,7 +229,7 @@ def main():
         # ahead of FABDEM. With max_valid 20 its values >= 20 fall through to FABDEM; raw, the plateau wins.
         write_coastal(tmp)
         fab_src = layers["sources"][1]
-        coastal = {"name": "deltadtm", "paths": [str(tmp / "deltadtm" / "DeltaDTM_v1_1_{name}.tif")]}
+        coastal = {"name": "deltadtm", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "deltadtm" / "DeltaDTM_v1_1_{name}.tif")]}
         raw_t = build_with(tmp, tiles_dir, base, "raw", [coastal, fab_src])
         cut_t = build_with(tmp, tiles_dir, base, "cut", [{**coastal, "max_valid": 20}, fab_src])
         land = lat < SEA_LAT - 0.002
