@@ -48,11 +48,40 @@ import argparse
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 
 from zemaneh_shamayim.terrain import terrain
 from zemaneh_shamayim.common import DEFAULT_CONFIG, config_path, load_config
 from zemaneh_shamayim.terrain.server_terrain import ServerTerrain
+
+
+class Progress:
+    """A vantage search's candidates traced so far, on stderr: one line redrawn in a terminal, a line every 10%
+    otherwise (a log file, nohup), each with the time left at the pace so far."""
+
+    def __init__(self, what: str):
+        self.what, self.t0, self.tty, self.shown = what, time.monotonic(), sys.stderr.isatty(), -1
+
+    @staticmethod
+    def _clock(s: float) -> str:
+        s = int(round(s))
+        return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+    def __call__(self, done: int, total: int) -> None:
+        pct = 100 * done // total
+        if not self.tty and pct // 10 == self.shown and done < total:
+            return
+        self.shown = pct // 10
+        took = time.monotonic() - self.t0
+        left = took / done * (total - done)
+        bar = "#" * (pct // 4) + "-" * (25 - pct // 4)
+        line = (f"# {self.what} [{bar}] {done}/{total} ({pct}%), {self._clock(took)} so far, "
+                f"~{self._clock(left)} left")
+        if self.tty:
+            print("\r" + line + (" " * 4 if done < total else "\n"), end="", file=sys.stderr, flush=True)
+        else:
+            print(line, file=sys.stderr, flush=True)
 
 
 def main(argv=None):
@@ -120,7 +149,8 @@ def main(argv=None):
     try:
         res = terrain.horizon_set(tiles, a.lat, a.lon, radius_km=a.radius_km, bbox=bbox, grid_m=a.grid_m, eye=a.eye,
                                   height=a.height, min_km=a.min_km, max_km=a.max_km,
-                                  moon=a.moon, moon_percentile=a.moon_percentile, all_spots=a.all_spots)
+                                  moon=a.moon, moon_percentile=a.moon_percentile, all_spots=a.all_spots,
+                                  progress=Progress("tracing spots"))
     except (FileNotFoundError, RuntimeError) as e:
         sys.exit(str(e))
     text = json.dumps(res, separators=(",", ":"))
