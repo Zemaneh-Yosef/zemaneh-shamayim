@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -447,3 +448,30 @@ def single_run(lock_file: Path):
     fetcher at a time, whether started by its timer or by hand (two would write the same cycle's files)."""
     with exclusive(lock_file, wait=False) as mine:
         yield mine
+
+
+class Progress:
+    """Log lines, not a bar that redraws itself: a run is started with nohup and read from a file, where a bar is
+    unreadable. At most one line every `every_s` seconds (and the last): done / total, the share, the time spent
+    and, once there is a rate, the time left. `extra` adds to the line (e.g. how many failed)."""
+
+    def __init__(self, what: str, total: int, every_s: float = 15.0, clock=time.monotonic):
+        self.what, self.total, self.every_s, self.clock = what, total, every_s, clock
+        self.t0 = self.last = clock()
+
+    def step(self, done: int, extra: str = "") -> str | None:
+        """Logs (and returns) the line if one is due."""
+        now = self.clock()
+        if done < self.total and now - self.last < self.every_s:
+            return None
+        self.last = now
+        spent = now - self.t0
+        left = f", about {fmt_duration(spent / done * (self.total - done))} left" if 0 < done < self.total else ""
+        line = f"  {self.what}: {done}/{self.total} ({done / max(1, self.total):.0%}), {fmt_duration(spent)} so far{left}{extra}"
+        logging.getLogger("progress").info("%s", line)
+        return line
+
+
+def fmt_duration(s: float) -> str:
+    s = int(round(s))
+    return f"{s // 3600} h {s % 3600 // 60:02d} min" if s >= 3600 else f"{s // 60} min {s % 60:02d} s" if s >= 60 else f"{s} s"
