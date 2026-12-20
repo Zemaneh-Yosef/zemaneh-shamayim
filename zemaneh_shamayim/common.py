@@ -88,8 +88,8 @@ DEFAULT_CONFIG = {
         "max_candidates": 1200,   # larger areas get a coarser grid (~25 ms per candidate spot); the area's peaks are added
         "moon_percentile": 90.0,  # &moon=1 in an area: spots at this percentile of horizon height (high
                                   # horizon = late moonrise / early moonset; 100 = the single worst spot)
-        "max_parallel": 2,        # horizon computations at once (each takes ~1-10 s of CPU): the number of
-                                  # worker processes that compute them (each keeps its own tiles in memory)
+        "max_parallel": None,     # horizon computations at once: the number of worker processes that compute
+                                  # them (each keeps its own tiles in memory). None: one per core (usable_cores)
         "worker_processes": True, # False: compute in the API process's threads (tests); they then share its GIL
         "answer_within_s": 45.0,  # a horizon not ready by then (a place's first: tiles to build) is answered
                                   # 503 {"computing": true, "retryAfterS"} and carries on in the background
@@ -236,7 +236,18 @@ def load_config(path: str | None = None) -> dict:
                 cfg[k].update(v)
             else:
                 cfg[k] = v
+    if not cfg["terrain"].get("max_parallel"):
+        cfg["terrain"]["max_parallel"] = usable_cores()
     return cfg
+
+
+def usable_cores() -> int:
+    """The processor cores this process may run on (a service can be confined to fewer than the machine has)."""
+    if hasattr(os, "process_cpu_count"):                   # Python 3.13+
+        return os.process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
 
 
 def forecast_hours(cfg: dict) -> list[int]:

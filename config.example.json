@@ -65,7 +65,7 @@
     "max_radius_km": 3.0,
     "max_area_radius_km": 30.0,
     "min_grid_m": 50.0,
-    "max_parallel": 2,
+    "max_parallel": null,
     "worker_processes": true,
     "answer_within_s": 45.0,
     "tile_answer_within_s": 8.0,

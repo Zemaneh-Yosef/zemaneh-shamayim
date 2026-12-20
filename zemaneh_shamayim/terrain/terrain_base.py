@@ -610,7 +610,7 @@ def main(argv=None) -> int:
     b.add_argument("--radius-km", type=float, default=0.0, help="the place's own radius around the point")
     b.add_argument("--count", action="store_true", help="only say how many surfaces that is")
     b.add_argument("--jobs", type=int, default=None,
-                   help="processes building at once (default: terrain.max_parallel, at most one per CPU)")
+                   help="processes building at once (default: terrain.max_parallel)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     from zemaneh_shamayim.server import serve  # noqa: PLC0415 (the server's tiles and settings)
@@ -629,7 +629,7 @@ def main(argv=None) -> int:
         if not (path.exists() and _load(path, anchor, s, width, h.base_revs) is not None):
             pending.append((i, (anchor, width)))
     failed = 0
-    jobs = a.jobs if a.jobs else min(int(cfg["terrain"].get("max_parallel", 1)), os.cpu_count() or 1)
+    jobs = a.jobs if a.jobs else int(cfg["terrain"]["max_parallel"])
     jobs = max(1, min(jobs, len(pending)))
     pool = None
     try:

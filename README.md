@@ -688,7 +688,8 @@ A modest VPS is enough: the server mostly needs disk and bandwidth, not CPU.
   chunk (`deploy/prebuild-places.txt`'s list: ~3.5 GB).
 * GEFS (optional): ~1250 requests per region per run, ~0.7 GB stored for the US box.
 * CPU / RAM: negligible; arrays are memory-mapped. While first horizons are computed, up to
-  `terrain.max_parallel` worker processes use a core and ~0.3–0.5 GB each (their own tiles in memory).
+  `terrain.max_parallel` worker processes (unset: one per core) use a core each and their own tiles in memory
+  (0.6–1.5 GB each seen on a busy server); set it lower where memory is short.
 
 </details>
 
