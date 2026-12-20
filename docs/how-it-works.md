@@ -250,6 +250,12 @@ is CPU-bound Python and numpy for seconds to minutes, and the API process answer
 that share one GIL, so a few first horizons at once (as right after a launch) would otherwise slow every other
 reply, cached ones too. The API's thread for a computation only waits for a worker's result.
 
+* An area's spots are independent, so they are traced on threads where the compiled angle calculation is built
+  (`terrain/kernel.py`, Rust; numpy holds Python's lock, so it gains nothing from them). A computation gets the
+  pool's size divided by the computations under way: all the cores when it is alone, half for the second. The
+  answer does not depend on the number (`tests/test_kernel.py`). The compiled code takes the arrays Python holds;
+  when a sample needs a tile or fine chunk not loaded yet, it stops, Python loads or builds it as before, and it
+  carries on from that direction.
 * The pool starts with the first computation, with the `forkserver` start method (fresh processes, not forks
   of the threaded server). Each worker keeps its own tiles in memory (up to ~12 × 26 MB) and shares the files
   on disk.

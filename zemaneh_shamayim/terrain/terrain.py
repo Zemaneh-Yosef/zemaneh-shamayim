@@ -56,12 +56,13 @@ import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
 from zemaneh_shamayim.common import load_npy
-from zemaneh_shamayim.terrain import sea
+from zemaneh_shamayim.terrain import kernel, sea
 
 log = logging.getLogger("terrain")
 
@@ -566,6 +567,24 @@ def _heights_on(tiles: Tiles, plat, plon, d, floor: float):
     return np.maximum(H, floor)
 
 
+def _compiled(tiles) -> "tuple | None":
+    """(tiles, fine, sea offset) for the compiled calculation (kernel.py), or None where it isn't built or these
+    tiles compute heights their own way."""
+    if not kernel.available():
+        return None
+    offset = 0.0
+    if isinstance(tiles, sea.AboveSea):
+        tiles, offset = tiles.raw, tiles.offset
+    fine = getattr(tiles, "fine", None)
+    if type(tiles).heights is not Tiles.heights:
+        return None
+    if fine is not None:
+        from zemaneh_shamayim.terrain import dem_layers
+        if type(fine).heights is not dem_layers.FineTiles.heights:
+            return None
+    return tiles, fine, offset
+
+
 def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: float = 0.0,
             alternates: bool = False, refine: bool = False):
     """For each azimuth: (best angle proxy [rad], its distance [m], its terrain height [m]). With alternates,
@@ -573,6 +592,16 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
     the coefficients of K_ALTERNATES but are not the main one (usually none), and a fifth: the lowest terrain
     height out to the farthest of them (floorM, see the module notes). With refine, crests between the steps
     are found (see REFINE_PEAKS); the coarse pre-screens leave it off."""
+    compiled = _compiled(tiles)
+    if compiled is not None:
+        from zemaneh_shamayim.terrain import dem_layers
+        raw, fine, offset = compiled
+        out = kernel.angles(raw, lat, lon, h_obs, az, ds, floor=floor, reff=REFF, sea_offset=offset, fine=fine,
+                            fine_deg=dem_layers.FINE_CHUNK_DEG, kalt=K_ALTERNATES if alternates else (),
+                            kref=K_REFINE if alternates else (), refine=refine, peaks=REFINE_PEAKS,
+                            samples=REFINE_SAMPLES, reach=REFINE_REACH)
+        if out is not None:
+            return out if alternates else out[:3]
     best_a, best_d, best_h = np.empty(len(az)), np.empty(len(az)), np.empty(len(az))
     alts: list[list[tuple[float, float]]] = [[] for _ in range(len(az))]
     lows = np.empty(len(az))
@@ -851,7 +880,7 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
 def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None,
                    grid_m: float = 100.0, eye: float = EYE_M, min_km: float = 1.0, max_km: float = 150.0,
                    max_candidates: int | None = None, moon: bool = False, moon_percentile: float = 90.0,
-                   all_spots: bool = False, progress=None) -> dict:
+                   all_spots: bool = False, progress=None, threads: int = 1) -> dict:
     """Spots within radius_km of (lat, lon), or inside bbox (south, west, north, east), whose horizon is
     the lowest in some sunrise / sunset direction, each with its full horizon (every direction of the area's
     ranges, uncut) and the azimuths where it is the lowest (wins): the client takes the earliest sunrise and
@@ -869,7 +898,9 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     Moon is for everyone in the area, not its peaks.
     all_spots: every candidate with its full horizon, kept or not (for checking the choice against them all:
     make_horizon.py --all-spots).
-    progress: called as progress(done, total) after each candidate is traced (make_horizon.py shows it)."""
+    progress: called as progress(done, total) after each candidate is traced (make_horizon.py shows it).
+    threads: how many spots are traced at once, where the compiled calculation is used (kernel.py; numpy holds
+    Python's lock, so threads gain nothing there). The answer is the same for any number."""
     floor = surface_floor(tiles.ground(lat, lon))
     grid = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
     while max_candidates and len(grid) > max_candidates:
@@ -890,12 +921,21 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     ds_coarse = steps_for(tiles, min_km, max_km, fine=False)
     # the area's earliest sunrise / latest sunset is over its lowest horizon: widen where even that hides the Sun
     ranges = sun_azimuth_ranges(lat, angle_deg_fn(tiles, cands, grounds + eye, ds_coarse, floor))
+
+    def trace(spot):
+        return horizon_for_point(tiles, spot[0], spot[1], eye=eye, min_km=min_km, max_km=max_km, az_ranges=ranges,
+                                 floor=floor)
+
+    pool = ThreadPoolExecutor(min(threads, len(cands))) if threads > 1 and _compiled(tiles) else None
     full = []
-    for la, lo_ in cands:
-        full.append(horizon_for_point(tiles, la, lo_, eye=eye, min_km=min_km, max_km=max_km, az_ranges=ranges,
-                                      floor=floor))
-        if progress:
-            progress(len(full), len(cands))
+    try:
+        for hz in (pool.map(trace, cands) if pool else map(trace, cands)):     # both keep the spots' order
+            full.append(hz)
+            if progress:
+                progress(len(full), len(cands))
+    finally:
+        if pool:
+            pool.shutdown(cancel_futures=True)
     wins: dict[int, dict] = {}
     for side in ranges:
         az = [q["azimuthDeg"] for q in full[0][side]]            # the same azimuths for every spot
@@ -1000,7 +1040,7 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
                 bbox=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
                 min_km: float = 1.0, max_km: float = 150.0, max_candidates: int | None = None,
                 moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None,
-                all_spots: bool = False, progress=None) -> dict:
+                all_spots: bool = False, progress=None, threads: int = 1) -> dict:
     """What the API returns: the exact point, or the vantage winners within radius_km of it or inside
     bbox (south, west, north, east; lat / lon then default to the box centre). With moon, also the
     moonrise / moonset sides (vantage mode: the spots at moon_percentile of horizon height).
@@ -1034,7 +1074,7 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
         res = {"mode": "vantage", **vantage_search(tiles, lat, lon, radius_km, bbox=bbox, grid_m=grid_m, eye=eye,
                                                    min_km=min_km, max_km=max_km, max_candidates=max_candidates,
                                                    moon=moon, moon_percentile=moon_percentile,
-                                                   all_spots=all_spots, progress=progress)}
+                                                   all_spots=all_spots, progress=progress, threads=threads)}
         if all_spots:
             params["allSpots"] = True
     if base is not None:

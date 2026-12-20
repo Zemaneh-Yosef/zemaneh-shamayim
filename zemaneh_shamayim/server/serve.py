@@ -611,6 +611,8 @@ class Horizons:
         self.sea = st.sea and st.sea.signature
         self.dir = data / "horizons"
         self.dir.mkdir(parents=True, exist_ok=True)
+        if not worker:
+            log.info("%s", st.describe())
         self.tiles_folder = folder
         self.slots = threading.BoundedSemaphore(int(t["max_parallel"]))
         self.extra_cache: "OrderedDict[tuple, bytes]" = OrderedDict()   # with_extra's answers
@@ -1197,7 +1199,7 @@ class Horizons:
                                       min_km=p["min_km"], max_km=p["max_km"],
                                       max_candidates=int(self.cfg["max_candidates"]),
                                       moon=p.get("moon", False), moon_percentile=p.get("moon_percentile", 90.0),
-                                      base=self.st.base_arg())
+                                      base=self.st.base_arg(), threads=job.get("threads", 1))
             if layers_v:
                 res["terrain"] = {"layers": layers_v, "sources": self.dem_sources}
             if fine_v:
@@ -1236,6 +1238,7 @@ class BuildPool:
         self.executor: concurrent.futures.ProcessPoolExecutor | None = None
         self.events = None
         self.tasks = 0
+        self.searching = 0                                # horizon computations handed to the workers, not done
         self.fine_running: dict[tuple, concurrent.futures.Future] = {}   # box -> fine_version under way
 
     def next_task(self) -> int:
@@ -1263,8 +1266,17 @@ class BuildPool:
                 log.exception("horizon worker event")
 
     def run(self, task: int, p: dict) -> tuple[bytes, bool, float | None]:
-        """Horizons._produce(p) in a worker: (body, partial, compute_s), once it is done."""
-        return self._call(_worker_build, task, p)
+        """Horizons._produce(p) in a worker: (body, partial, compute_s), once it is done. An area's spots are
+        traced on the worker's share of the cores (kernel.py): all of them when nothing else is being computed,
+        half for the second computation, and so on. Threads beyond the cores only take turns."""
+        with self.lock:
+            self.searching += 1
+            threads = max(1, self.size // self.searching)
+        try:
+            return self._call(_worker_build, task, p, threads)
+        finally:
+            with self.lock:
+                self.searching -= 1
 
     def fine_version(self, box: tuple[float, float, float, float]) -> str | None:
         """FineTiles.version(*box) in a worker (building the chunks missing there), once it is done; asked again
@@ -1325,9 +1337,9 @@ def _worker_timing(kind: str, seconds: float) -> None:
     _WORKER["events"].put((_WORKER.get("task"), kind, seconds))
 
 
-def _worker_build(task: int, p: dict) -> tuple[bytes, bool, float | None]:
+def _worker_build(task: int, p: dict, threads: int = 1) -> tuple[bytes, bool, float | None]:
     events = _WORKER["events"]
-    job = {"terrain_s": 0.0, "search_from": None, "search_terrain_s": 0.0,
+    job = {"terrain_s": 0.0, "search_from": None, "search_terrain_s": 0.0, "threads": threads,
            "on_search": lambda: events.put((task, "search", 0.0))}
     _WORKER.update(job=job, task=task)
     try:

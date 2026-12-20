@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 
 from zemaneh_shamayim.terrain import dem_layers
+from zemaneh_shamayim.terrain import kernel
 from zemaneh_shamayim.terrain import sea
 from zemaneh_shamayim.terrain import terrain
 from zemaneh_shamayim.terrain import terrain_base
@@ -76,7 +77,8 @@ class ServerTerrain:
 
     def describe(self) -> str:
         return (f"terrain: bare-earth layers {self.dem or 'none (plain SRTM)'} ({', '.join(self.dem_sources) or self.layers_out}); "
-                f"fine {self.fine['sig'] + ' within %g km' % self.fine['km'] if self.fine else 'none'}")
+                f"fine {self.fine['sig'] + ' within %g km' % self.fine['km'] if self.fine else 'none'}; "
+                f"angles {'compiled (kernel.py)' if kernel.available() else 'numpy (kernel.py: not built)'}")
 
     def base_revs(self, tiles) -> str:
         """Which merged tiles a base surface was built from, and their revisions (dem_layers.py build --force): a

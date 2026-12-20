@@ -5,3 +5,4 @@ config.json.bak
 config.json.tmp
 .env
 requirements.lock
+zemaneh_shamayim/terrain/native/target/

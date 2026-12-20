@@ -193,8 +193,17 @@ cd /opt/zmanim-sky-server
 sudo python3 -m venv venv
 sudo venv/bin/pip install -r requirements.txt
 sudo venv/bin/pip freeze | sudo tee requirements.lock > /dev/null   # the exact versions that work here
+sudo apt install cargo       # optional, builds the compiled angle calculation (next): numpy does it otherwise, 2-10x slower
+sudo cargo build --release --manifest-path zemaneh_shamayim/terrain/native/Cargo.toml
 sudo install -o zmanim-sky -g zmanim-sky -m 600 config.example.json config.json   # edit: contact e-mail, regions
 ```
+
+The compiled angle calculation (`zemaneh_shamayim/terrain/native/`, Rust, no packages to download) gives the same
+answers as the numpy code, to the last digit (`tests/test_kernel.py`), in about half the time on one core. It also
+lets an area's spots be traced on several cores at once: on this repository's benchmark (a 0.8 km area, 199 spots) 70 s
+became 32 s on one core and 7.4 s on six. Where it is not built, or after `ZMANIM_KERNEL=off`, the numpy code runs;
+a library built from other code than the Python expects is refused with a warning, so build it again after every
+upgrade (the service logs which one it uses at start).
 
 `config.json` can hold API tokens (Cloudflare, Earthdata), so it is readable by the service user only;
 `suggest_region.py --save` keeps it that way. The systemd units in `deploy/` sandbox the services: the
@@ -600,6 +609,7 @@ sudo rsync -a --exclude config.json --exclude venv --exclude requirements.lock -
 sudo chown -R root: /opt/zmanim-sky-server && sudo chown zmanim-sky: /opt/zmanim-sky-server/config.json
 sudo chmod 600 /opt/zmanim-sky-server/config.json
 cd /opt/zmanim-sky-server
+sudo cargo build --release --manifest-path zemaneh_shamayim/terrain/native/Cargo.toml   # the compiled angles (see Install)
 sudo venv/bin/pip install -r requirements.txt -c requirements.lock   # no surprise upgrades; drop -c to take new ones
 diff <(sudo -u zmanim-sky python3 -c 'import json;print(*sorted(json.load(open("config.example.json"))),sep="\n")') \
      <(sudo -u zmanim-sky python3 -c 'import json;print(*sorted(json.load(open("config.json"))),sep="\n")')   # sections new in the example
@@ -608,6 +618,18 @@ sudo systemctl daemon-reload
 sudo systemctl start zmanim-sky-fetch.timer zmanim-sky-api.service
 curl http://127.0.0.1:8787/v1/status
 ```
+
+**Old terrain.** Changing the terrain sources or the base level's settings starts new cache folders
+(`dem-layers/<signature>`, `dem-fine/<signature>`, `base-surfaces/<signature>-<signature>`) and leaves the old ones,
+which can be hundreds of GB. Once the new version is checked, list and then delete them:
+
+```sh
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup             # lists them, deletes nothing
+sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup --delete
+```
+
+It lists only folders named like a signature and not the ones the config uses, and leaves a kind alone while the
+folder in use isn't there yet. Going back to the old version afterwards means building its terrain again.
 
 A running backfill or fetch keeps its old code until it ends. If an upgrade adds fields to the GFS fetch,
 the next fetcher run sees that the stored cycle lacks them and downloads it again; until then the API
@@ -748,6 +770,8 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_terrain_alternates.py` | alternate horizon points on a stub terrain (a near ridge highest in standard refraction, a farther, higher one overtaking it in strong refraction) and `floorM` |
 | `test_moon_horizon.py` | moon horizons on analytic terrain: the Sun's output unchanged by `moon=1`, every moonrise / moonset direction of the 18.6-year cycle covered, the percentile in an area, the cache key |
 | `test_peaks.py` | an area's vantage spots as ChaiTables' Mosaic Search finds them, on made-up terrain: its 1 km squares and quarter-square checks, eye 1.8 m; a plain slope (no true peak, the area's highest point kept), one peak per hill and the lower of two tops 180 m apart dropped, the highest kept under a cap, and the vantage search taking the grid and the peaks together, keeping exactly the spots whose full horizon is the lowest somewhere, each with both sides whole |
+| `test_kernel.py` | the compiled angle calculation (skipped where it isn't built) gives numpy's answers for points, the Moon, fine terrain with holes, a measured sea, int16 and float32 tiles, places west and south of 0, and areas, and an area traced on 8 threads gives the same answer as one at a time |
+| `test_cleanup.py` | `server.cleanup` lists only old cache folders, deletes only with `--delete`, and leaves a kind alone when the folder in use isn't there |
 | `test_horizon_workers.py` | horizons computed in worker processes: real searches on a synthetic tile outside the API process, one computation per place when 8 ask at once (more than `api.max_threads`), cached answers quick while two vantage searches run, a killed worker reported once and the pool started anew, errors carried back, the search time learned from the worker |
 | `test_request_limits.py` | what requests alone cannot make the server do: a map tile's zoom checked before any arithmetic on it, non-finite parameters refused, at most `terrain.max_waiting` requests waiting and `terrain.max_jobs` computations queued (the rest told "computing" at once), old finished jobs dropped, nothing fetched or built on a nearly full disk (`terrain.min_free_gb`) while stored answers are served |
 | `test_horizon_pending.py` | a slow first horizon: answered 503 "computing" in time with an estimate from the work left (the tiles its rays cross), computed once in the background however often it is asked for, then served; the timings learned and kept; a failure reported once, then retried |
