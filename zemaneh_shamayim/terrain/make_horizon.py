@@ -34,8 +34,13 @@ Output (a HorizonSet; pass it straight to getVisibleSunrise / getVisibleSunset /
                  "wins": {"sunrise": [[az1, az2], ...], "sunset": [...]}}, ...], "params": {...}}
 
 --radius-km 0 (default): the exact coordinates. With a radius (or --bbox), a grid of candidate spots (--grid-m)
-within it is searched and the few that see lowest in some direction are kept; the calculator then
-gives the earliest sunrise / latest sunset among them, each from its own position and height.
+and the area's peaks are each traced in full, and every one that sees lowest in some direction is kept with its
+whole horizon; the calculator then gives the earliest sunrise / latest sunset among them, each from its own
+position and height. --all-spots writes every candidate instead, to check that choice against them all:
+
+    python3 -m zemaneh_shamayim.terrain.make_horizon 31.784 35.2137 --radius-km 1.5 --out jerusalem.json
+    python3 -m zemaneh_shamayim.terrain.make_horizon 31.784 35.2137 --radius-km 1.5 --all-spots --out jerusalem-all.json
+    (then, in royzmanimwebsite: node _denoDebug/checkVantage.mjs jerusalem.json jerusalem-all.json Asia/Jerusalem)
 """
 from __future__ import annotations
 
@@ -77,6 +82,9 @@ def main(argv=None):
                     help="also moonrise / moonset horizons (the Moon's wider range of directions)")
     ap.add_argument("--moon-percentile", type=float, default=90.0,
                     help="vantage mode: moon spots at this percentile of horizon height (default 90)")
+    ap.add_argument("--all-spots", action="store_true",
+                    help="vantage mode: every candidate spot with its full horizon, kept or not (to check the "
+                         "choice: royzmanimwebsite's _denoDebug/checkVantage.mjs compares the two)")
     ap.add_argument("--out", type=Path)
     a = ap.parse_args(argv)
     bbox = [float(v) for v in a.bbox.split(",")] if a.bbox else None
@@ -112,7 +120,7 @@ def main(argv=None):
     try:
         res = terrain.horizon_set(tiles, a.lat, a.lon, radius_km=a.radius_km, bbox=bbox, grid_m=a.grid_m, eye=a.eye,
                                   height=a.height, min_km=a.min_km, max_km=a.max_km,
-                                  moon=a.moon, moon_percentile=a.moon_percentile)
+                                  moon=a.moon, moon_percentile=a.moon_percentile, all_spots=a.all_spots)
     except (FileNotFoundError, RuntimeError) as e:
         sys.exit(str(e))
     text = json.dumps(res, separators=(",", ":"))

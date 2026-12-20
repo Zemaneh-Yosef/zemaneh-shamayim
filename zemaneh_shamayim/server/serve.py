@@ -519,7 +519,7 @@ class HorizonTiming:
     measurement of each replaces its default (networks and CPUs differ by far more than the average's step)."""
 
     DEFAULTS = {"skadi": 15.0, "tile": 60.0, "fine": 6.0, "base": 10.0, "compute": 1.0}
-    BASE_S, SPOT_S = 1.0, 0.04
+    BASE_S, SPOT_S = 1.0, 0.9                     # SPOT_S: one vantage spot's full horizon (~0.85 s measured, 1" tiles)
     ALPHA = 0.3                                    # weight of the newest measurement
 
     def __init__(self, path: Path, layers_out: Path | None):
@@ -870,8 +870,8 @@ class Horizons:
                 continue
             tiles += 1
         fine = self.tiles.fine.missing(*self._reach(p, self.fine["km"])) if self.fine else 0
-        # an area's vantage spots: every spot of its grid (max_candidates at most) and its peaks, one per mosaic
-        # square at most (terrain.vantage_search); the moon's horizon reuses the grid
+        # an area's vantage spots, each traced in full: every spot of its grid (max_candidates at most) and its
+        # peaks, one per mosaic square at most (terrain.vantage_search); the moon's horizon reuses the grid
         spots = 1
         if p["bbox"] or p["radius_km"] > 0:
             spots = min(int(self.cfg["max_candidates"]), len(terrain.candidate_grid(

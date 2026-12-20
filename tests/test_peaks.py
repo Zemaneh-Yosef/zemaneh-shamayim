@@ -7,6 +7,8 @@
      pair dropped as not unique
   4. max_peaks keeps the highest
   5. vantage_search searches the grid and those peaks together (gridM, peaks, mosaicKm)
+  6. it keeps exactly the spots whose full horizon is the lowest at some azimuth, each with both sides whole
+     (all_spots: every candidate, kept or not)
 
     python3 tests/test_peaks.py
 """
@@ -107,6 +109,22 @@ def main():
         assert abs(q["height"] - (q["ground"] + terrain.EYE_M)) < 0.11, q   # (rounded to 0.1 m)
     print(f"   ok: {res['candidates']} spots ({len(grid)} grid + 2 peaks), {len(res['points'])} vantage point(s), "
           f"eye ground + {terrain.EYE_M} m")
+    print("6. the spots kept: the lowest at some azimuth, horizons whole")
+    every = terrain.vantage_search(tiles, lat0, lon0, bbox=BBOX, grid_m=grid_m, max_km=20.0, all_spots=True)
+    assert len(every["points"]) == res["candidates"]
+    lowest = set()
+    for side in ("sunrise", "sunset"):
+        ang = np.array([[(q["heightM"] - p["height"]) / (q["distanceKm"] * 1000) - q["distanceKm"] * 1000 / (2 * terrain.REFF)
+                         for q in p[side]] for p in every["points"]])
+        lowest |= {(every["points"][k]["lat"], every["points"][k]["lon"]) for k in np.argmin(ang, axis=0)}
+    kept = {(q["lat"], q["lon"]) for q in res["points"]}
+    assert kept == lowest, (sorted(kept), sorted(lowest))
+    whole = {(p["lat"], p["lon"]): p for p in every["points"]}
+    for q in res["points"]:
+        for side in ("sunrise", "sunset"):
+            assert q[side] == whole[(q["lat"], q["lon"])][side], side
+    assert res["fullHorizons"] is True
+    print(f"   ok: {len(kept)} kept of {len(every['points'])}, each lowest somewhere, both sides whole")
     print("all peak tests passed")
 
 

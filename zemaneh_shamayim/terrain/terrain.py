@@ -7,8 +7,9 @@ dem_layers.py (3DEP, MRDEM, FABDEM, ...) are used instead wherever they exist.
 
 horizon_for_point():  the horizon (the highest-angle terrain point, every 0.1 deg of azimuth across
                       the year's sunrise and sunset directions) seen from one observer.
-vantage_search():     all grid points within a radius, keeping the few that - in some direction - have
-                      the lowest horizon, i.e. give the earliest sunrise / latest sunset there.
+vantage_search():     an area's grid spots and peaks, each traced in full, keeping every one that has the
+                      lowest horizon in some direction, with its whole horizon: the client finds the
+                      earliest sunrise / latest sunset among them.
 
 moon_horizon():       with moon=True, a "moon" entry: ONE composite horizon over the Moon's wider range of
                       directions. At each azimuth it is the horizon of the spot at the `moon_percentile`
@@ -66,10 +67,10 @@ log = logging.getLogger("terrain")
 # Bump when a change here alters the horizons computed from the same terrain data (selection, sampling,
 # floors, ...): it is part of serve.py's cache key, so cached horizons are recomputed. Version 1 leaves the
 # key as it always was, so existing caches stay valid.
-ALGO_VERSION = 7                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
+ALGO_VERSION = 6                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
                                     # 5: groundM, and the base level's candidates (terrain_base.py);
-                                    # 6: vantage spots are the area's peaks (peak_candidates), eye 1.8 m;
-                                    # 7: vantage spots are the grid and the peaks together
+                                    # 6: eye 1.8 m; vantage spots: the grid and the peaks, each traced in
+                                    # full, every spot lowest in some direction kept, horizons uncut
 
 # The observer's eye above the ground where no height is given: ChaiTables' "typical 1.8 m for observer
 # height" (chaimkeller/software: hgtobs = 1.8 in rdhalba4.c, netzski6.c and MapModule.bas; the question in
@@ -795,41 +796,27 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
     return [(la, lo) for _, la, lo in kept], np.array([h for h, _, _ in kept])
 
 
-def _select(prof: np.ndarray, tol_deg: float, max_points: int):
-    """Fewest candidate spots so that every azimuth (column of prof: angle proxies [rad]) has one with the
-    lowest horizon, within tol_deg. Returns (chosen candidate indices, boolean matrix: good enough)."""
-    env = prof.min(axis=0)
-    good = prof <= env[None, :] + math.radians(tol_deg)      # within tolerance of the lowest horizon
-    # greedy set cover: fewest points so that every azimuth has a (near-)best point
-    uncovered = np.ones(prof.shape[1], dtype=bool)
-    chosen = []
-    while uncovered.any() and len(chosen) < max_points:
-        gain = (good & uncovered[None, :]).sum(axis=1)
-        p = int(np.argmax(gain))
-        if gain[p] == 0:
-            break
-        chosen.append(p)
-        uncovered &= ~good[p]
-    if uncovered.any():                                       # cap reached: exact best for the rest
-        for k in np.where(uncovered)[0]:
-            p = int(np.argmin(prof[:, k]))
-            if p not in chosen:
-                chosen.append(p)
-    return chosen, good
-
-
 def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None,
                    grid_m: float = 100.0, eye: float = EYE_M, min_km: float = 1.0, max_km: float = 150.0,
-                   max_points: int = 12, tol_deg: float = 0.003, max_candidates: int | None = None,
-                   moon: bool = False, moon_percentile: float = 90.0) -> dict:
+                   max_candidates: int | None = None, moon: bool = False, moon_percentile: float = 90.0,
+                   all_spots: bool = False) -> dict:
     """Spots within radius_km of (lat, lon), or inside bbox (south, west, north, east), whose horizon is
-    the lowest somewhere in the sunrise / sunset directions, each with its full-resolution horizon and the
-    azimuths where it wins: the earliest sunrise and latest sunset among them, as ChaiTables takes among its
-    vantage points. The spots are every dry spot of a grid_m grid (widened until max_candidates fit) and the
-    area's peaks (peak_candidates, as ChaiTables' Mosaic Search finds them): the grid finds a lower spot facing
-    a gap in the horizon, the peaks the summits a grid steps over.
+    the lowest in some sunrise / sunset direction, each with its full horizon (every direction of the area's
+    ranges, uncut) and the azimuths where it is the lowest (wins): the client takes the earliest sunrise and
+    latest sunset among them, as ChaiTables takes among its vantage points.
+
+    The candidates are every dry spot of a grid_m grid (widened until max_candidates fit) and the area's peaks
+    (peak_candidates, as ChaiTables' Mosaic Search finds them): the grid finds a lower spot facing a gap in the
+    horizon, the peaks the summits a grid steps over. Every candidate's horizon is computed in full
+    (horizon_for_point: every 0.1 degree, the full distance steps with the crests refined), and a spot is kept
+    when its horizon is the lowest at one of those azimuths. A coarser screen (0.5 degree, coarse distances)
+    misses narrow gaps and the exact tops of near ridges, and cutting a kept spot's horizon to where it wins
+    drops it where, by its own height's refraction, it still sees the Sun first: both put the result seconds
+    to tens of seconds from tracing every spot (docs/how-it-works.md, Areas).
     With moon, also the composite moon horizon at moon_percentile (see moon_horizon), over the grid alone: the
-    Moon is for everyone in the area, not its peaks."""
+    Moon is for everyone in the area, not its peaks.
+    all_spots: every candidate with its full horizon, kept or not (for checking the choice against them all:
+    make_horizon.py --all-spots)."""
     floor = surface_floor(tiles.ground(lat, lon))
     grid = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
     while max_candidates and len(grid) > max_candidates:
@@ -850,37 +837,26 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     ds_coarse = steps_for(tiles, min_km, max_km, fine=False)
     # the area's earliest sunrise / latest sunset is over its lowest horizon: widen where even that hides the Sun
     ranges = sun_azimuth_ranges(lat, angle_deg_fn(tiles, cands, grounds + eye, ds_coarse, floor))
-    winners: dict[int, dict] = {}
-    for side, (lo, hi) in ranges.items():
-        az = np.arange(lo, hi + 1e-9, 0.5)
-        prof = np.empty((len(cands), len(az)))
-        for p, (la, lo_) in enumerate(cands):
-            prof[p] = _angles(tiles, la, lo_, grounds[p] + eye, az, ds_coarse, floor=floor)[0]
-        # chosen twice, and both kept: among the grid alone (what the grid found before the peaks were added)
-        # and among the grid and the peaks. A peak lowers the best horizon of some directions, so one choice
-        # alone can drop a grid spot that, between the 0.5 degree samples, is the better one there; with both,
-        # the peaks only add spots, and the earliest sunrise / latest sunset can only be earlier / later.
-        wins: dict[int, set] = {}
-        for n in sorted({len(grid), len(cands)} - {0}):
-            chosen, good = _select(prof[:n], tol_deg, max_points)
-            for p in chosen:
-                wins.setdefault(p, set()).update(np.where(good[p])[0].tolist())
-        for p, ks in wins.items():
-            if ks:
-                winners.setdefault(p, {"wins": {}})["wins"][side] = _ranges([float(az[k]) for k in sorted(ks)], 0.5)
+    full = [horizon_for_point(tiles, la, lo_, eye=eye, min_km=min_km, max_km=max_km, az_ranges=ranges, floor=floor)
+            for la, lo_ in cands]
+    wins: dict[int, dict] = {}
+    for side in ranges:
+        az = [q["azimuthDeg"] for q in full[0][side]]            # the same azimuths for every spot
+        ang = np.array([[((q["heightM"] - h["height"]) / (q["distanceKm"] * 1000)
+                          - q["distanceKm"] * 1000 / (2 * REFF)) for q in h[side]] for h in full])
+        best = np.argmin(ang, axis=0)
+        for p in np.unique(best):
+            wins.setdefault(int(p), {})[side] = _ranges([az[k] for k in np.where(best == p)[0]], 0.1)
+    # each kept spot with both sides whole: one lowest only at sunset can still see the Sun rise first (by its
+    # own height's refraction, or along the Sun's slanted path), and did in the checks
     points = []
-    for p, w in winners.items():
-        la, lo_ = cands[p]
-        hz = horizon_for_point(tiles, la, lo_, eye=eye, min_km=min_km, max_km=max_km,
-                               sides=tuple(w["wins"]), az_ranges=ranges, floor=floor)
-        hz["wins"] = w["wins"]
-        for side, rr in w["wins"].items():                   # keep only the directions this point serves
-            keep = lambda a: any(_in_range(a, lo - 3, hi + 3) for lo, hi in rr)   # noqa: E731
-            hz[side] = [q for q in hz[side] if keep(q["azimuthDeg"])]
+    for p in (range(len(full)) if all_spots else wins):
+        hz = full[p]
+        hz["wins"] = wins.get(p, {})
         points.append(hz)
-    points.sort(key=lambda q: -sum(b - a for r in q["wins"].values() for a, b in r))
+    points.sort(key=lambda q: -sum(((b - a) % 360) for r in q["wins"].values() for a, b in r))
     out = {"candidates": len(cands), "gridM": round(grid_m, 1), "peaks": len(peaks), "mosaicKm": MOSAIC_KM,
-           "points": points}
+           "fullHorizons": True, "points": points}
     if moon:
         out["moon"] = moon_horizon(tiles, lat, lon, grid, np.maximum(graw, floor) + eye, floor=floor,
                                    min_km=min_km, max_km=max_km, percentile=moon_percentile)
@@ -966,7 +942,8 @@ def _ranges(azs: list[float], step: float):
 def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None, *, radius_km: float = 0.0,
                 bbox=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
                 min_km: float = 1.0, max_km: float = 150.0, max_candidates: int | None = None,
-                moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None) -> dict:
+                moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None,
+                all_spots: bool = False) -> dict:
     """What the API returns: the exact point, or the vantage winners within radius_km of it or inside
     bbox (south, west, north, east; lat / lon then default to the box centre). With moon, also the
     moonrise / moonset sides (vantage mode: the spots at moon_percentile of horizon height).
@@ -998,7 +975,10 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
     else:
         res = {"mode": "vantage", **vantage_search(tiles, lat, lon, radius_km, bbox=bbox, grid_m=grid_m, eye=eye,
                                                    min_km=min_km, max_km=max_km, max_candidates=max_candidates,
-                                                   moon=moon, moon_percentile=moon_percentile)}
+                                                   moon=moon, moon_percentile=moon_percentile,
+                                                   all_spots=all_spots)}
+        if all_spots:
+            params["allSpots"] = True
     if base is not None:
         add_base(tiles, lat, lon, res["points"], base)
     res["params"] = params
