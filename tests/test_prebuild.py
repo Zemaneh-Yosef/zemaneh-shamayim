@@ -175,11 +175,31 @@ def dry_run_part(tmp: Path):
     check(not (tmp / "data" / "base-surfaces").exists(), "nothing built")
 
 
+def progress_part():
+    now = [0.0]
+    p = prebuild.Progress("things", 200, every_s=15.0, clock=lambda: now[0])
+    check(p.step(0) is None, "no line before the first interval")
+    now[0] = 10.0
+    check(p.step(20) is None, "nor 10 s in")
+    now[0] = 30.0
+    line = p.step(50)
+    check(line is not None and "50/200 (25%)" in line and "30 s so far" in line and "about 1 min 30 s left" in line,
+          f"a line when the interval is up, with the time left ({line.strip() if line else line})")
+    now[0] = 31.0
+    check(p.step(60) is None, "not again straight away")
+    now[0] = 70.0
+    line = p.step(200, "; 2 failed")
+    check(line is not None and "200/200 (100%)" in line and "left" not in line and line.endswith("; 2 failed"),
+          "the last line always, with no time left, and the extra text")
+    check(prebuild.fmt_duration(59) == "59 s" and prebuild.fmt_duration(3725) == "1 h 02 min", "durations read plainly")
+
+
 def main():
     cfg = load_config(str(HERE / "does-not-exist.json"))
     with tempfile.TemporaryDirectory() as d:
         api_part(Path(d))
     warmer_part()
+    progress_part()
     with tempfile.TemporaryDirectory() as d:
         areas_part(cfg, Path(d))
     with tempfile.TemporaryDirectory() as d:

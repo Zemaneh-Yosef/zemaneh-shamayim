@@ -582,6 +582,9 @@ sudo -u zmanim-sky deploy/prebuild.sh --dry-run                                 
   The API builds what each needs, tiles, fine chunks and base surfaces, as for a request, and the answer is then
   in its cache; for a place visitors use, that alone does everything below. And the regions' base surfaces
   (`--regions`), for a first visit anywhere there.
+* **Progress**: reading the cache and asking for the horizons each log a line every 15-30 s (`horizons: 1200/6492
+  (18%), 41 min 10 s so far, about 3 h 05 min left`), in the file you redirect to, so `tail -f prebuild.log` shows it.
+  The time left is the average so far, rough while the first horizons are still computing.
 * **After a deploy that changed the cache key**, the old files are still in `<data_dir>/horizons` under their old
   keys: they are the demand. Keep them until this has run once; the old ones can then be removed (they are no
   longer read).

@@ -63,6 +63,33 @@ FINE_MAX_KM = 10.0     # the list's km is the community's radius plus this (terr
 log = logging.getLogger("prebuild")
 
 
+class Progress:
+    """Log lines, not a bar that redraws itself: a run is started with nohup and read from a file, where a bar is
+    unreadable. At most one line every `every_s` seconds (and the last): done / total, the share, the time spent
+    and, once there is a rate, the time left. `extra` adds to the line (e.g. how many failed)."""
+
+    def __init__(self, what: str, total: int, every_s: float = 15.0, clock=time.monotonic):
+        self.what, self.total, self.every_s, self.clock = what, total, every_s, clock
+        self.t0 = self.last = clock()
+
+    def step(self, done: int, extra: str = "") -> str | None:
+        """Logs (and returns) the line if one is due."""
+        now = self.clock()
+        if done < self.total and now - self.last < self.every_s:
+            return None
+        self.last = now
+        spent = now - self.t0
+        left = f", about {fmt_duration(spent / done * (self.total - done))} left" if 0 < done < self.total else ""
+        line = f"  {self.what}: {done}/{self.total} ({done / max(1, self.total):.0%}), {fmt_duration(spent)} so far{left}{extra}"
+        log.info("%s", line)
+        return line
+
+
+def fmt_duration(s: float) -> str:
+    s = int(round(s))
+    return f"{s // 3600} h {s % 3600 // 60:02d} min" if s >= 3600 else f"{s // 60} min {s % 60:02d} s" if s >= 60 else f"{s} s"
+
+
 # ─── Where ─────────────────────────────────────────────────────────────────────
 
 def read_list(path: Path, fields: int) -> list[list[str]]:
@@ -186,7 +213,11 @@ def demand(horizons_dir: Path, cfg: dict) -> list[dict[str, str]]:
     if index.stamp is None:
         index = None
     seen, out, bad, gone = set(), [], 0, 0
-    for f in sorted(horizons_dir.glob("*.json.gz")):
+    files = sorted(horizons_dir.glob("*.json.gz"))
+    log.info("reading the %d horizons in the cache (a few minutes)", len(files))
+    progress = Progress("cache read", len(files))
+    for n, f in enumerate(files, 1):
+        progress.step(n - 1, f"; {len(out)} distinct places")
         try:
             p = stored_params(json.loads(gzip.decompress(f.read_bytes()))["params"])
             q = requery(p, cfg, index)
@@ -202,6 +233,7 @@ def demand(horizons_dir: Path, cfg: dict) -> list[dict[str, str]]:
         if key not in seen:
             seen.add(key)
             out.append(q)
+    progress.step(len(files), f"; {len(out)} distinct places")
     if bad:
         log.info("%d cached files couldn't be read (skipped)", bad)
     if gone:
@@ -287,6 +319,7 @@ class Warmer:
         self.api, self.parallel, self.timeout_s = api.rstrip("/"), parallel, timeout_s
         self.lock = threading.Lock()
         self.done = self.failed = 0
+        self.every_s = 30.0
 
     def one(self, q: dict[str, str]) -> bool:
         url = f"{self.api}/v1/horizon?{urllib.parse.urlencode(q)}"
@@ -317,18 +350,23 @@ class Warmer:
     def all(self, queries: list[dict[str, str]], label: str) -> int:
         if not queries:
             return 0
-        t0, n = time.monotonic(), len(queries)
+        n = len(queries)
         log.info("%s: %d horizons, %d at a time", label, n, self.parallel)
+        progress = Progress("horizons", n, self.every_s)
         with concurrent.futures.ThreadPoolExecutor(self.parallel) as pool:
             futures = [pool.submit(self.one, q) for q in queries]
-            for i, f in enumerate(concurrent.futures.as_completed(futures), 1):
+            while True:                      # a line every few seconds even while nothing has finished yet
+                finished = sum(f.done() for f in futures)
+                progress.step(finished, f"; {self.failed} failed" if self.failed else "")
+                if finished == n:
+                    break
+                concurrent.futures.wait(futures, timeout=min(self.every_s, 5.0),
+                                        return_when=concurrent.futures.ALL_COMPLETED)
+            for f in futures:
                 ok = f.result()
                 with self.lock:
                     self.done += ok
                     self.failed += not ok
-                if i % 25 == 0 or i == n:
-                    el = time.monotonic() - t0
-                    log.info("  %d/%d; about %.0f min left", i, n, el / i * (n - i) / 60)
         return sum(1 for f in futures if not f.result())
 
 
