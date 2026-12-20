@@ -566,6 +566,15 @@ class HorizonTiming:
             log.warning("could not save %s: %s", self.path, e)
 
 
+def fine_box(p: dict, fine_km: float) -> tuple[float, float, float, float]:
+    """(south, west, north, east) of the fine terrain, out to fine_km, that a horizon with these params reads."""
+    km = fine_km + (0.0 if p["bbox"] else p["radius_km"])
+    s, w, n, e = p["bbox"] or (p["lat"], p["lon"], p["lat"], p["lon"])
+    dlat = km / 111.19
+    dlon = km / (111.19 * max(0.05, math.cos(math.radians((s + n) / 2))))
+    return s - dlat, w - dlon, n + dlat, e + dlon
+
+
 class Horizons:
     """Terrain horizons, computed on demand and cached as gzip JSON files.
 
@@ -725,14 +734,58 @@ class Horizons:
         horizons (and cache keys) when it is turned on."""
         if not self.fine:
             return None
-        km = self.fine["km"] + (0.0 if p["bbox"] else p["radius_km"])
-        s, w, n, e = p["bbox"] or (p["lat"], p["lon"], p["lat"], p["lon"])
-        dlat = km / 111.19
-        dlon = km / (111.19 * max(0.05, math.cos(math.radians((s + n) / 2))))
-        box = (s - dlat, w - dlon, n + dlat, e + dlon)
+        box = fine_box(p, self.fine["km"])
         if getattr(self, "pool", None) is not None and self.tiles.fine.missing(*box):
             return self.pool.fine_version(box)             # chunks to build: in a worker process
         return self.tiles.fine.version(*box)
+
+    def fine_version_soon(self, p: dict) -> str | None:
+        """fine_version() for a request: chunks still to be built are built in the background, and the request
+        waits tile_answer_within_s for them, then raises HorizonPending (503 "computing"). The workers may be
+        busy with searches for a long time, and requests that waited for them without limit would take every
+        request thread, so that nothing at all got answered."""
+        if not self.fine or self.pool is None:
+            return self.fine_version(p)
+        box = fine_box(p, self.fine["km"])
+        missing = self.tiles.fine.missing(*box)
+        if not missing:
+            return self.tiles.fine.version(*box)
+        jkey = "fine:" + json.dumps(box)
+        now = time.monotonic()
+        with self.jobs_lock:
+            job = self.jobs.get(jkey)
+            if job is not None and job["done"].is_set() and now - job["finished"] > 300:
+                job = None                         # an old failure: try again
+            if job is None:
+                self._admit("this place's terrain version", now)
+                job = {"done": threading.Event(), "version": None, "error": None, "finished": 0.0, "started": now}
+                self.jobs[jkey] = job
+                threading.Thread(target=self._run_fine, args=(jkey, job, box), name=jkey, daemon=True).start()
+        if not self._wait(job, self.tile_answer_within_s):
+            raise HorizonPending(missing * self.timing.v["fine"], {"fineChunks": missing},
+                                 "the fine terrain here is still being built (first request for this place)")
+        if job["error"] is not None:
+            with self.jobs_lock:
+                if self.jobs.get(jkey) is job:
+                    del self.jobs[jkey]            # reported once; the next request tries again
+            raise job["error"]
+        return job["version"]
+
+    def _run_fine(self, jkey: str, job: dict, box: tuple[float, float, float, float]) -> None:
+        """The fine chunks in `box` built by a worker, in their own thread; the version (or error) goes to
+        `job`, which is dropped once it succeeds (later requests find the chunks on disk)."""
+        try:
+            job["version"] = self.pool.fine_version(box)
+        except Exception as e:                     # handed to the request that waits for it
+            if not isinstance(e, (KeyError, ValueError, LookupError, RuntimeError, FileNotFoundError)):
+                log.exception("terrain version %s failed", jkey)
+            job["error"] = e
+        job["finished"] = time.monotonic()
+        job["done"].set()
+        if job["error"] is None:
+            with self.jobs_lock:
+                if self.jobs.get(jkey) is job:
+                    del self.jobs[jkey]
 
     def layers_version(self, p: dict) -> str | None:
         """The bare-earth layers' part in a horizon with these params: their signature, plus the revisions of
@@ -755,7 +808,7 @@ class Horizons:
         A stored horizon whose terrain.fine.version, terrain.layers or terrain.algo (absent: 1) differs is out
         of date. "datum": the vertical datum the layered terrain's heights are in."""
         p = self.params(q, max_bbox_km)
-        return {"fine": self.fine_version(p), "layers": self.layers_version(p), "algo": terrain.ALGO_VERSION,
+        return {"fine": self.fine_version_soon(p), "layers": self.layers_version(p), "algo": terrain.ALGO_VERSION,
                 "base": terrain_base.signature(self.base),
                 **({"datum": "EGM2008"} if self.dem else {}),      # the merged tiles' vertical datum
                 **({"sea": self.sea} if self.sea else {})}         # heights count from this measured sea level

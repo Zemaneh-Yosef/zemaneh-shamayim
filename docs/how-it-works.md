@@ -526,7 +526,7 @@ next request tries again), as `"terrain": {"layers": <version>, "sources": [...]
 "withinKm", "sources"}}`. Both versions are part of its cache key. `GET /v1/terrain-version` takes the same query as
 `/v1/horizon` and answers with them alone (`{"fine": ..., "layers": ...}`, and `"datum": "EGM2008"` when
 layered terrain is on), without computing the horizon
-(building the fine chunks it would read if needed). royzmanimwebsite asks it about once a day for each
+(building the fine chunks it would read if needed; a request waits `terrain.tile_answer_within_s` for that, then gets 503 "computing" like a first horizon). royzmanimwebsite asks it about once a day for each
 stored horizon and downloads the horizon again only when the two differ, so visitors get new terrain
 where it changed and nothing else is downloaded again.
 
