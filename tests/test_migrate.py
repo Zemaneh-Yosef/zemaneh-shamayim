@@ -33,6 +33,14 @@ NONE_CHUNKS = [(500 + i, 100) for i in range(6)]  # fine chunks no fine source c
 DATA_CHUNK = (315, 352)
 
 
+def _nothing(config, nice):
+    pass
+
+
+def _echo(item):
+    return "seven" if item == 7 else None
+
+
 def write_sources(tmp: Path) -> None:
     import rasterio
     from rasterio.transform import from_origin
@@ -112,6 +120,9 @@ def main() -> int:
         check(migrate.prefer_to_be_killed(0) is True, "the OOM score can be set (here to 0)")
     else:
         check(migrate.prefer_to_be_killed() is False, "no /proc: nothing set, no error")
+    # recycling: more items than a pool's workers take (jobs x recycle), several batches, every item once
+    got = migrate.run_pool("t", _echo, list(range(13)), 2, _nothing, None, 0, recycle=2)
+    check(got == [(7, "seven")], f"13 items in batches of 4, one failing: all run, the failure listed ({got})")
     check(migrate.tile_key(migrate.TILE.fullmatch("S05W070.npy")) == (-5, -70)
           and migrate.chunk_key(migrate.CHUNK.fullmatch("s0012w0345.none")) == (-12, -345)
           and migrate.SURFACE.fullmatch("24_5560_-15640_w80.npz").groups() == ("24", "5560", "-15640", "80"),

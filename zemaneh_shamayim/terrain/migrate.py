@@ -167,9 +167,11 @@ def _surface(item) -> str | None:
 def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, nice: int,
              every_s: float = 30.0, restarts: int = 5, recycle: int | None = None) -> list[tuple]:
     """fn(item) for every item, `jobs` processes at once, with progress lines; [(item, error)] of those that failed.
+    With `recycle`, the items go in batches of jobs x recycle, each with a new pool, so the memory long-lived
+    workers gather (open files, GDAL's caches, fragmentation) is given back. (Not ProcessPoolExecutor's
+    max_tasks_per_child: on the server every worker ended after its last item and none took its place.)
     A process that dies (killed, out of memory) takes the pool with it: the items not finished go round again in a
-    new pool, up to `restarts` times, then fail. With `recycle`, a process is replaced by a new one after that many
-    items, so the memory a long-lived worker accumulates (open files, GDAL's caches, fragmentation) is given back."""
+    new pool; after `restarts` such deaths, what is left fails."""
     if not items:
         return []
     failed: list[tuple] = []
@@ -177,13 +179,13 @@ def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, n
     progress = Progress(label, len(items), every_s)
     methods = multiprocessing.get_all_start_methods()
     ctx = multiprocessing.get_context("forkserver" if "forkserver" in methods else "spawn")
-    for attempt in range(restarts + 1):
+    deaths = 0
+    while len(finished) < len(items) and deaths <= restarts:
         todo = [it for it in items if it not in finished]
-        if not todo:
-            break
+        if recycle:
+            todo = todo[:max(1, jobs) * recycle]
         pool = concurrent.futures.ProcessPoolExecutor(max(1, min(jobs, len(todo))), mp_context=ctx,
-                                                      initializer=init, initargs=(config, nice),
-                                                      max_tasks_per_child=recycle or None)
+                                                      initializer=init, initargs=(config, nice))
         broken = clean = False
         try:
             futures = {pool.submit(fn, it): it for it in todo}
@@ -204,10 +206,10 @@ def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, n
             clean = True
         finally:                                          # an interrupt doesn't wait for the builds under way
             pool.shutdown(wait=clean and not broken, cancel_futures=True)
-        if not broken:
-            break
-        log.warning("a worker process died (out of memory?): %d items go on in new processes",
-                    len([it for it in items if it not in finished]))
+        if broken:
+            deaths += 1
+            log.warning("a worker process died (out of memory?): %d items go on in new processes",
+                        len(items) - len(finished))
     failed += [(it, "the worker process died") for it in items if it not in finished]
     progress.step(len(items))
     return failed
