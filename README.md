@@ -194,7 +194,7 @@ sudo python3 -m venv venv
 sudo venv/bin/pip install -r requirements.txt
 sudo venv/bin/pip freeze | sudo tee requirements.lock > /dev/null   # the exact versions that work here
 sudo apt install cargo       # optional, builds the compiled angle calculation (next): numpy does it otherwise, 2-10x slower
-sudo cargo build --release --manifest-path zemaneh_shamayim/terrain/native/Cargo.toml
+sudo cargo build --release --manifest-path zemaneh_shamayim/terrain/native/Cargo.toml   # for this machine's processor (.cargo/config.toml)
 sudo install -o zmanim-sky -g zmanim-sky -m 600 config.example.json config.json   # edit: contact e-mail, regions
 ```
 

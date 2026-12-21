@@ -1,0 +1,5 @@
+# Build the compiled angle calculation (zemaneh_shamayim/terrain/native) for the processor it is built on:
+# a little faster, with the same answers (tests/test_kernel.py). The library then only suits that processor:
+# build it on the machine that runs it, and again if that machine's processor changes.
+[build]
+rustflags = ["-C", "target-cpu=native"]
