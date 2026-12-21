@@ -102,6 +102,21 @@ def link_markers(old: Path, new: Path, markers: dict[tuple, str], names, verify,
     return linked, notes, build
 
 
+OOM_ADJ = 500                # added to the migration's score when the machine runs out of memory (-1000..1000)
+
+
+def prefer_to_be_killed(adj: int = OOM_ADJ) -> bool:
+    """Makes this process (and the workers it starts) the kernel's first choice when memory runs out, so that
+    the API, which the visitors use, isn't killed instead (it was, once: it is the largest process). Raising the
+    score needs no privilege. True if it was set; False where there is no /proc (not Linux)."""
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write(str(adj))
+        return True
+    except OSError:
+        return False
+
+
 # ─── The workers ──────────────────────────────────────────────────────────────
 
 _W: dict = {}
@@ -112,12 +127,14 @@ def _terrain_init(config: str | None, nice: int) -> None:
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s [migrate worker %(process)d] %(message)s")
     if nice and hasattr(os, "nice"):
         os.nice(nice)
+    prefer_to_be_killed()
     _W["st"] = ServerTerrain(load_config(config))
 
 
 def _surface_init(config: str | None, nice: int) -> None:
     if nice and hasattr(os, "nice"):
         os.nice(nice)
+    prefer_to_be_killed()
     terrain_base._build_init(config)
 
 
@@ -216,6 +233,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     do = set(a.only or ("tiles", "fine", "surfaces"))
+    if prefer_to_be_killed():
+        log.info("out of memory: this run's processes are killed before the API (oom_score_adj %d)", OOM_ADJ)
 
     cfg = load_config(a.config)
     t, data = cfg["terrain"], Path(cfg["data_dir"])

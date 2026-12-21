@@ -108,6 +108,10 @@ def main() -> int:
         check(n == 0 and len(notes) == 1 and len(build) == 10 - migrate.SAMPLES and not list(new.iterdir()),
               "markers that come out differently: none linked, the rest left to build")
 
+    if os.path.exists("/proc/self/oom_score_adj"):                 # Linux
+        check(migrate.prefer_to_be_killed(0) is True, "the OOM score can be set (here to 0)")
+    else:
+        check(migrate.prefer_to_be_killed() is False, "no /proc: nothing set, no error")
     check(migrate.tile_key(migrate.TILE.fullmatch("S05W070.npy")) == (-5, -70)
           and migrate.chunk_key(migrate.CHUNK.fullmatch("s0012w0345.none")) == (-12, -345)
           and migrate.SURFACE.fullmatch("24_5560_-15640_w80.npz").groups() == ("24", "5560", "-15640", "80"),
