@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import os
 import sys
 import tempfile
@@ -23,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from zemaneh_shamayim.common import load_config  # noqa: E402
-from zemaneh_shamayim.terrain import dem_layers, migrate  # noqa: E402
+from zemaneh_shamayim.terrain import dem_layers, migrate, terrain, terrain_base  # noqa: E402
 from zemaneh_shamayim.terrain.server_terrain import ServerTerrain  # noqa: E402
 
 LAT_I, LON_I = 31, 35
@@ -39,6 +40,31 @@ def _nothing(config, nice):
 
 def _echo(item):
     return "seven" if item == 7 else None
+
+
+def _die_once(item):
+    """Kills its process on the first item asked for (a file marks it done), as the kernel does out of memory."""
+    flag = Path(item[0])
+    if not flag.exists():
+        flag.write_text("")
+        os._exit(1)
+    return None
+
+
+def _surface_reads(item):
+    """In a process set up as migrate sets one up for surfaces: whether it would build a tile."""
+    return "builds tiles" if terrain_base._BUILD["h"].tiles.builder is not None else None
+
+
+def disk_filter(a: np.ndarray, r: int, op) -> np.ndarray:
+    """The disk filter by its definition: every row of the disk on its own."""
+    n, p = a.shape[0], np.pad(a, r, mode="edge")
+    out = np.full(a.shape, -np.inf if op is np.maximum else np.inf, a.dtype)
+    for i in range(-r, r + 1):
+        w = math.isqrt(r * r - i * i)
+        for j in range(-w, w + 1):
+            out = op(out, p[r + i:r + i + n, r + j:r + j + a.shape[1]])
+    return out
 
 
 def write_sources(tmp: Path) -> None:
@@ -123,6 +149,43 @@ def main() -> int:
     # recycling: more items than a pool's workers take (jobs x recycle), several batches, every item once
     got = migrate.run_pool("t", _echo, list(range(13)), 2, _nothing, None, 0, recycle=2)
     check(got == [(7, "seven")], f"13 items in batches of 4, one failing: all run, the failure listed ({got})")
+    # memory: no more processes than the free memory holds, half as many after one is killed
+    real, migrate.available_mb = migrate.available_mb, lambda: 9000
+    try:
+        check((migrate.fit_jobs(6, 1500), migrate.fit_jobs(2, 1500), migrate.fit_jobs(6, 0)) == (4, 2, 6),
+              "9 GB free, 3 of them kept: 4 processes of 1.5 GB, not 6; 2 stay 2")
+        migrate.available_mb = lambda: 1000
+        check(migrate.fit_jobs(6, 1500) == 1, "hardly any memory: one process, not none")
+        migrate.available_mb = lambda: None
+        check(migrate.fit_jobs(6, 1500) == 6, "free memory unknown: as many as asked")
+    finally:
+        migrate.available_mb = real
+    lines: list[str] = []
+    handler = migrate.logging.Handler()
+    handler.emit = lambda rec: lines.append(rec.getMessage())
+    migrate.log.addHandler(handler)
+    with tempfile.TemporaryDirectory() as d:
+        got = migrate.run_pool("t", _die_once, [(str(Path(d) / "flag"), i) for i in range(9)], 4, _nothing, None, 0)
+    migrate.log.removeHandler(handler)
+    check(got == [] and any("2 at a time" in m for m in lines), f"a killed process: every item still done, 2 at a time after 4 ({lines})")
+
+    # the surfaces' filters and tiles
+    rng = np.random.default_rng(1)
+    a = rng.normal(0, 100, (70, 70)).astype(np.float32)
+    check(all(np.array_equal(terrain_base._rank(a, r, op), disk_filter(a, r, op))
+              for r in (1, 2, 5, 13) for op in (np.maximum, np.minimum)), "the disk filters equal their definition")
+    s = terrain_base.settings(None)
+    same_tiles = []
+    for lat, lon, width in ((31.75, 35.24, None), (40.02, -74.9, None), (-16.8, 179.9, 55.0), (0.1, -0.1, None)):
+        node = terrain_base.anchor_for(lat, lon)
+        n = 2 * terrain_base.half_cells(width or s["width_km"], s) + 1
+        k = (np.arange(n) - n // 2) * terrain_base.GRID_KM
+        dlat, dlon, kx = terrain_base.lattice(node[0])
+        la, lo = np.meshgrid(node[1] * dlat + k / 111.19, node[2] * dlon + k / kx, indexing="ij")
+        same_tiles.append(sorted({(i, (j + 180) % 360 - 180) for i, j in terrain_base.tiles_under(la, lo)})
+                          == terrain_base.tiles_spanned(node, s, width))
+    check(all(same_tiles), f"tiles_spanned gives the tiles a surface reads, also over 0 and 180 degrees ({same_tiles})")
+
     check(migrate.tile_key(migrate.TILE.fullmatch("S05W070.npy")) == (-5, -70)
           and migrate.chunk_key(migrate.CHUNK.fullmatch("s0012w0345.none")) == (-12, -345)
           and migrate.SURFACE.fullmatch("24_5560_-15640_w80.npz").groups() == ("24", "5560", "-15640", "80"),
@@ -198,6 +261,40 @@ def main() -> int:
         todo = migrate.surface_todo(bcfg, tmp, new_layers, None, old_layers)
         check(todo == [((24, 5560, -15640), None), ((24, 5560, -15680), 55.0)],
               f"base surfaces: the old folder's, less those already there, the default width as None ({todo})")
+        under = migrate.surface_tiles(todo, new_layers, st2.base)
+        node = ((24, 5560, -15640), None)
+        full = set(terrain_base.tiles_spanned(node[0], st2.base))
+        check(under[node] == full and len(full) > 20, f"a surface far from the old tiles lacks all it reaches ({len(full)})")
+        for k in full:
+            (new_layers / f"{terrain.tile_name(*k)}.sea").write_text("")
+        check(migrate.surface_tiles(todo, new_layers, st2.base)[node] == set(), "  and none once they are there")
+        got = migrate.run_pool("s", _surface_reads, [1, 2], 1, migrate._surface_init, str(with_base), 0)
+        check(got == [], f"the processes that build surfaces can't build tiles ({got})")
+
+        # main: the tiles under the surfaces are built first; a surface whose tile fails waits for the next run
+        for k in full:
+            (new_layers / f"{terrain.tile_name(*k)}.sea").unlink()
+        calls = []
+
+        def pool(label, fn, items, jobs, init, config, nice, **kw):
+            calls.append((label, len(items)))
+            if fn is migrate._tile:
+                for k in items[1:]:
+                    (new_layers / f"{terrain.tile_name(*k)}.sea").write_text("")
+                return [(items[0], "no network")]
+            return []
+
+        real, migrate.run_pool = migrate.run_pool, pool
+        try:
+            rc = migrate.main(["--config", str(with_base), "--from-layers", old_layers.name, "--only", "surfaces"])
+        finally:
+            migrate.run_pool = real
+        both = set().union(*under.values())
+        bad = min(both)
+        waiting = sum(bad in v for v in under.values())
+        check(rc != 0 and calls[0] == ("tiles under the surfaces", len(both))
+              and calls[1:] == ([("surfaces", 2 - waiting)] if waiting < 2 else []),
+              f"surfaces: their {len(both)} missing tiles first, then those that have them all ({calls}, {waiting} waiting)")
     return 0 if ok else 1
 
 

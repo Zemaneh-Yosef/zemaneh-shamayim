@@ -142,14 +142,15 @@ def _rank(a: np.ndarray, r: int, op) -> np.ndarray:
     if r <= 0:
         return a.copy()
     n = a.shape[0]
-    rows: dict[int, np.ndarray] = {}                      # half-width -> a's running windows of that width
-    out = None
+    rows: dict[int, list[int]] = {}                       # half-width -> the disk's rows that wide
     for i in range(-r, r + 1):
-        w = math.isqrt(r * r - i * i)
-        if w not in rows:
-            rows[w] = np.pad(_run(a, w, op), ((r, r), (0, 0)), mode="edge")
-        win = rows[w][r + i:r + i + n]
-        out = win.copy() if out is None else op(out, win, out=out)
+        rows.setdefault(math.isqrt(r * r - i * i), []).append(i)
+    out = None
+    for w, offsets in rows.items():                       # one width's windows in memory at a time
+        wide = np.pad(_run(a, w, op), ((r, r), (0, 0)), mode="edge")
+        for i in offsets:
+            win = wide[r + i:r + i + n]
+            out = win.copy() if out is None else op(out, win, out=out)
     return out
 
 
@@ -423,6 +424,16 @@ def tiles_under(la: np.ndarray, lo: np.ndarray) -> list[tuple[int, int]]:
 # and takes some seconds to build; a stored one is compressed and loads in milliseconds. One folder per settings
 # signature and terrain key; each file keeps the revisions of the merged tiles it was built from (dem_layers.py
 # build --force), and is rebuilt when one changed.
+
+def tiles_spanned(anchor: tuple[int, int, int], s: dict, width_km: float | None = None) -> list[tuple[int, int]]:
+    """tiles_under for the surface at a lattice node, from its corners alone (Surface.tiles_used, not built)."""
+    band, row, col = anchor
+    dlat, dlon, kx = lattice(band)
+    k = half_cells(float(width_km or s["width_km"]), s) * GRID_KM
+    la = np.floor(row * dlat + np.array([-k, k]) / 111.19).astype(int)
+    lo = np.floor(col * dlon + np.array([-k, k]) / kx).astype(int)
+    return sorted({(i, (j + 180) % 360 - 180) for i in range(la[0], la[1] + 1) for j in range(lo[0], lo[1] + 1)})
+
 
 def _store_path(store: Path, anchor, s: dict, width_km: float | None, key_extra: str) -> Path:
     b, r, c = anchor

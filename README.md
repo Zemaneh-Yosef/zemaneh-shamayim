@@ -624,14 +624,24 @@ curl http://127.0.0.1:8787/v1/status
 
 **Rebuilding the terrain ahead.** The same change leaves every tile, fine chunk and base surface to be built
 again, one place's horizon at a time as visitors come. `terrain.migrate` builds them all up front from the names in the
-old folders, several at a time and at low priority, with a progress line every 30 s; stop it with Ctrl-C and start
+old folders, several at a time and at low priority, with a progress line every 30 s; stop it and start
 it again and it carries on. A few sea / no-land tiles and empty fine chunks are built the normal way first and, if
 they come out the same, the rest are hard-linked from the old folder instead of built.
 
 ```sh
 sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.terrain.migrate --dry-run     # only counts
-sudo -u zmanim-sky nohup venv/bin/python -m zemaneh_shamayim.terrain.migrate --jobs 4 > ~/migrate.log 2>&1 &
+sudo systemd-run --unit=zmanim-migrate -p User=zmanim-sky -p WorkingDirectory=$PWD -p Nice=10 \
+    -p MemoryMax=7G -p MemorySwapMax=0 -p OOMPolicy=continue $PWD/venv/bin/python -m zemaneh_shamayim.terrain.migrate --jobs 3
+journalctl -fu zmanim-migrate                    # its log; stop it with: sudo systemctl stop zmanim-migrate
 ```
+
+It starts no more processes than the free memory holds, and halves them when one is killed. That is an estimate;
+`MemoryMax` is a hard limit on the migration: beyond it the kernel kills one of its processes (`OOMPolicy=continue`,
+or systemd would stop the whole run at the first kill). It limits only the migration, so the machine can still run
+out if the rest grows: set it to what the machine has left beside the API and everything else (the 7G above is for
+18 GB, with about 9 GB for an API of 2 workers and 2 GB for the rest), and `--jobs` to fit inside it (about 1.5 GB
+each), since the free-memory estimate reads the whole machine, not the limit. A base surface reaches ~265 km from its place, so the merged tiles it lacks are
+built before it; a surface whose tile couldn't be built is left for the next run.
 
 Then `server.prebuild --horizons` computes the horizons themselves, quickly, from the terrain now in place.
 
@@ -787,7 +797,7 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_moon_horizon.py` | moon horizons on analytic terrain: the Sun's output unchanged by `moon=1`, every moonrise / moonset direction of the 18.6-year cycle covered, the percentile in an area, the cache key |
 | `test_peaks.py` | an area's vantage spots as ChaiTables' Mosaic Search finds them, on made-up terrain: its 1 km squares and quarter-square checks, eye 1.8 m; a plain slope (no true peak, the area's highest point kept), one peak per hill and the lower of two tops 180 m apart dropped, the highest kept under a cap, and the vantage search taking the grid and the peaks together, keeping exactly the spots whose full horizon is the lowest somewhere, each with both sides whole |
 | `test_kernel.py` | the compiled angle calculation (skipped where it isn't built) gives numpy's answers for points, the Moon, fine terrain with holes, a measured sea, int16 and float32 tiles, places west and south of 0, and areas, and an area traced on 8 threads gives the same answer as one at a time |
-| `test_migrate.py` | `terrain.migrate`: the new folders are built from the names in the old ones (a land tile and a fine chunk equal to the old, sea / no-land tiles and empty chunks built a few at a time and the rest hard-linked, none linked when a sample comes out differently, `--no-link`, `--dry-run`, a second run with nothing to do) |
+| `test_migrate.py` | `terrain.migrate`: the new folders are built from the names in the old ones (a land tile and a fine chunk equal to the old, sea / no-land tiles and empty chunks built a few at a time and the rest hard-linked, none linked when a sample comes out differently, `--no-link`, `--dry-run`, a second run with nothing to do); fewer processes when memory is short or one is killed; the tiles under the base surfaces are built before them |
 | `test_cleanup.py` | `server.cleanup` lists only old cache folders, deletes only with `--delete`, and leaves a kind alone when the folder in use isn't there |
 | `test_horizon_workers.py` | horizons computed in worker processes: real searches on a synthetic tile outside the API process, one computation per place when 8 ask at once (more than `api.max_threads`), cached answers quick while two vantage searches run, a killed worker reported once and the pool started anew, errors carried back, the search time learned from the worker |
 | `test_request_limits.py` | what requests alone cannot make the server do: a map tile's zoom checked before any arithmetic on it, non-finite parameters refused, at most `terrain.max_waiting` requests waiting and `terrain.max_jobs` computations queued (the rest told "computing" at once), old finished jobs dropped, nothing fetched or built on a nearly full disk (`terrain.min_free_gb`) while stored answers are served |

@@ -13,7 +13,20 @@ the old folders (the places visitors have used), several at a time and at low pr
      (.none) don't depend on the heights. A few of each are built the normal way and, if they come out the same,
      the others are hard-linked from the old folder instead of being built (--no-link: build them all);
   2. the merged 1" tiles, then 3. the fine chunks, each by `--jobs` processes (default one per usable core);
-  4. the base-level surfaces (terrain_base.py), which read the tiles.
+  4. the base-level surfaces (terrain_base.py), which read the tiles. A surface reaches ~265 km from its place, past
+     the tiles the old folder held, so the tiles it lacks are built first, as in step 2; the processes that build
+     surfaces only read tiles. A surface with a tile that couldn't be built is left for the next run.
+
+Memory: before each batch the number of processes is cut to what the free memory holds (fit_jobs), and halved when
+one is killed. That is an estimate. For a hard limit on this run, start it in a systemd unit of its own
+(MemorySwapMax=0: killed at the limit instead of filling the swap; OOMPolicy=continue: one killed process does not
+stop the unit). It limits only the migration: leave room for the API and the rest, and give --jobs to fit inside it,
+since fit_jobs reads the whole machine's free memory (7G and 3 jobs: 18 GB, the API at about 9 GB):
+
+    sudo systemd-run --unit=zmanim-migrate -p User=zmanim-sky -p MemoryMax=7G -p MemorySwapMax=0 \\
+        -p OOMPolicy=continue -p Nice=10 -p WorkingDirectory=$PWD \\
+        $PWD/venv/bin/python -m zemaneh_shamayim.terrain.migrate --jobs 3
+    journalctl -fu zmanim-migrate                                         # its log
 
 Only what the new folders lack is built, so a run can be stopped (Ctrl-C) and started again; it is safe beside the
 running API (files are written whole, and a tile is built by one process at a time). A tile or chunk that can't be
@@ -37,6 +50,10 @@ from zemaneh_shamayim.terrain import dem_layers, terrain, terrain_base
 log = logging.getLogger("migrate")
 
 RECYCLE = 25                 # items a worker process does before a new one takes its place (--recycle)
+# Memory one process may need, MB (choices, above the peaks measured: 0.8 GB for a merged tile, 0.6 GB for a surface). A
+# tile may also fill GDAL's block cache (up to 512 MB, dem_layers.Builder); fine chunks are taken to need as much.
+TILE_MB, SURFACE_MB = 1500, 900
+RESERVE_MB = 3000            # left free for the API and the rest of the machine (a choice)
 SAMPLES = 4                  # markers of each kind built the normal way before the rest are linked
 TILE = re.compile(r"([NS])(\d{2})([EW])(\d{3})\.(npy|plain|sea)$")
 CHUNK = re.compile(r"([ns])(\d{4})([ew])(\d{4})\.(npy|none)$")
@@ -136,6 +153,7 @@ def _surface_init(config: str | None, nice: int) -> None:
         os.nice(nice)
     prefer_to_be_killed()
     terrain_base._build_init(config)
+    terrain_base._BUILD["h"].tiles.builder = None         # reads only: the tiles are there (surface_tiles)
 
 
 def _tile(key: tuple[int, int]) -> str | None:
@@ -164,14 +182,32 @@ def _surface(item) -> str | None:
     return error
 
 
+def available_mb() -> int | None:
+    """The machine's memory free for new work (MemAvailable); None where that can't be read (not Linux)."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return None
+
+
+def fit_jobs(jobs: int, each_mb: int) -> int:
+    """`jobs`, or fewer if the free memory less RESERVE_MB doesn't hold that many processes of each_mb (at least 1)."""
+    free = available_mb()
+    return jobs if free is None or not each_mb else max(1, min(jobs, (free - RESERVE_MB) // each_mb))
+
+
 def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, nice: int,
-             every_s: float = 30.0, restarts: int = 5, recycle: int | None = None) -> list[tuple]:
+             every_s: float = 30.0, restarts: int = 5, recycle: int | None = None, each_mb: int = 0) -> list[tuple]:
     """fn(item) for every item, `jobs` processes at once, with progress lines; [(item, error)] of those that failed.
     With `recycle`, the items go in batches of jobs x recycle, each with a new pool, so the memory long-lived
     workers gather (open files, GDAL's caches, fragmentation) is given back. (Not ProcessPoolExecutor's
     max_tasks_per_child: on the server every worker ended after its last item and none took its place.)
     A process that dies (killed, out of memory) takes the pool with it: the items not finished go round again in a
-    new pool; after `restarts` such deaths, what is left fails."""
+    new pool of half as many processes; after `restarts` such deaths, what is left fails. each_mb: the memory one
+    process may need; every pool has no more processes than the free memory holds (fit_jobs)."""
     if not items:
         return []
     failed: list[tuple] = []
@@ -179,12 +215,16 @@ def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, n
     progress = Progress(label, len(items), every_s)
     methods = multiprocessing.get_all_start_methods()
     ctx = multiprocessing.get_context("forkserver" if "forkserver" in methods else "spawn")
-    deaths = 0
+    deaths = said = 0
     while len(finished) < len(items) and deaths <= restarts:
         todo = [it for it in items if it not in finished]
+        now = fit_jobs(max(1, jobs), each_mb)
+        if now < jobs and now != said:
+            log.info("%s: %d at a time instead of %d, for the memory free now", label, now, jobs)
+        said = now
         if recycle:
-            todo = todo[:max(1, jobs) * recycle]
-        pool = concurrent.futures.ProcessPoolExecutor(max(1, min(jobs, len(todo))), mp_context=ctx,
+            todo = todo[:now * recycle]
+        pool = concurrent.futures.ProcessPoolExecutor(min(now, len(todo)), mp_context=ctx,
                                                       initializer=init, initargs=(config, nice))
         broken = clean = False
         try:
@@ -208,8 +248,9 @@ def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, n
             pool.shutdown(wait=clean and not broken, cancel_futures=True)
         if broken:
             deaths += 1
-            log.warning("a worker process died (out of memory?): %d items go on in new processes",
-                        len(items) - len(finished))
+            jobs = max(1, now // 2)
+            log.warning("a worker process died (out of memory?): %d items go on, %d at a time",
+                        len(items) - len(finished), jobs)
     failed += [(it, "the worker process died") for it in items if it not in finished]
     progress.step(len(items))
     return failed
@@ -309,17 +350,31 @@ def main(argv=None) -> int:
     if "tiles" in do and tiles_todo:
         log.info("merged tiles: %d, %d at a time", len(tiles_todo), jobs)
         failed += [("tile", k, e) for k, e in run_pool("tiles", _tile, tiles_todo, jobs, _terrain_init, a.config, a.nice,
-                                                              recycle=a.recycle)]
+                                                              recycle=a.recycle, each_mb=TILE_MB)]
     if "fine" in do and chunks_todo:
         log.info("fine chunks: %d, %d at a time", len(chunks_todo), jobs)
         failed += [("fine chunk", k, e) for k, e in run_pool("fine chunks", _chunk, chunks_todo, jobs, _terrain_init,
-                                                              a.config, a.nice, recycle=a.recycle)]
+                                                              a.config, a.nice, recycle=a.recycle, each_mb=TILE_MB)]
     if "surfaces" in do:
         surfaces = surface_todo(cfg, data, new_layers, a.from_base, old_layers)
+        if surfaces and new_layers and (t.get("layers") or {}).get("auto_build"):
+            under = surface_tiles(surfaces, new_layers, terrain_base.settings(t.get("base")))
+            lacking = sorted(set().union(*under.values()))
+            if lacking:
+                log.info("merged tiles under the surfaces: %d, %d at a time", len(lacking), jobs)
+                failed += [("tile", k, e) for k, e in run_pool("tiles under the surfaces", _tile, lacking, jobs,
+                                                               _terrain_init, a.config, a.nice, recycle=a.recycle,
+                                                               each_mb=TILE_MB)]
+                there = {k for k in lacking if has_tile(new_layers, k)}
+                for item, need in under.items():
+                    if need - there:
+                        names = ", ".join(terrain.tile_name(*k) for k in sorted(need - there))
+                        failed.append(("surface", item, f"left for the next run: no merged tile {names}"))
+                surfaces = [item for item in surfaces if not under[item] - there]
         if surfaces:
             log.info("base surfaces: %d, %d at a time", len(surfaces), jobs)
             failed += [("surface", k, e) for k, e in run_pool("surfaces", _surface, surfaces, jobs, _surface_init,
-                                                              a.config, a.nice, recycle=a.recycle)]
+                                                              a.config, a.nice, recycle=a.recycle, each_mb=SURFACE_MB)]
     for kind, k, e in failed[:50]:
         log.warning("failed: %s %s: %s", kind, k, e)
     if failed:
@@ -328,6 +383,24 @@ def main(argv=None) -> int:
         return 1
     log.info("=== done in %s", fmt_duration(time.monotonic() - t0))
     return 0
+
+
+def has_tile(layers: Path, key: tuple[int, int]) -> bool:
+    f = layers / terrain.tile_name(*key)
+    return any(f.with_suffix(x).exists() for x in (".npy", ".plain", ".sea"))
+
+
+def surface_tiles(surfaces: list, layers: Path, s: dict) -> dict:
+    """{(node, width): the merged tiles under that surface that are not built yet}."""
+    lacks: dict[tuple[int, int], bool] = {}
+    out = {}
+    for anchor, width in surfaces:
+        keys = terrain_base.tiles_spanned(anchor, s, width)
+        for k in keys:
+            if k not in lacks:
+                lacks[k] = not has_tile(layers, k)
+        out[(anchor, width)] = {k for k in keys if lacks[k]}
+    return out
 
 
 def surface_todo(cfg: dict, data: Path, new_layers: Path | None, given: str | None, old_layers: Path | None) -> list:
