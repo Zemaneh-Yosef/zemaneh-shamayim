@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -90,7 +91,8 @@ DEFAULT_CONFIG = {
         "moon_percentile": 90.0,  # &moon=1 in an area: spots at this percentile of horizon height (high
                                   # horizon = late moonrise / early moonset; 100 = the single worst spot)
         "max_parallel": None,     # horizon computations at once: the number of worker processes that compute
-                                  # them (each keeps its own tiles in memory). None: one per core (usable_cores)
+                                  # them (each keeps its own tiles in memory). None: one per core, or fewer
+                                  # where memory holds fewer (default_parallel)
         "worker_processes": True, # False: compute in the API process's threads (tests); they then share its GIL
         "answer_within_s": 45.0,  # a horizon not ready by then (a place's first: tiles to build) is answered
                                   # 503 {"computing": true, "retryAfterS"} and carries on in the background
@@ -238,7 +240,7 @@ def load_config(path: str | None = None) -> dict:
             else:
                 cfg[k] = v
     if not cfg["terrain"].get("max_parallel"):
-        cfg["terrain"]["max_parallel"] = usable_cores()
+        cfg["terrain"]["max_parallel"] = default_parallel()
     return cfg
 
 
@@ -249,6 +251,45 @@ def usable_cores() -> int:
     if hasattr(os, "sched_getaffinity"):
         return len(os.sched_getaffinity(0))
     return os.cpu_count() or 1
+
+
+# For the default terrain.max_parallel, MB: the largest resident sizes seen on the live server (2026-12, a
+# 6-core, 18 GB machine building first horizons) of the API process and of one worker process.
+API_MB, WORKER_MB = 3800, 2400
+MEMORY_SHARE = 0.75          # of the machine's memory, as the API's unit allows it (deploy/zmanim-sky-api.service)
+
+
+def memory_budget_mb(proc: Path = Path("/proc"), cgroups: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """The memory the API may use: MEMORY_SHARE of the machine's, or less where this process's cgroup (or one
+    above it) has a lower memory.max. None where that can't be read (not Linux)."""
+    try:
+        total = re.search(r"^MemTotal:\s+(\d+) kB", (proc / "meminfo").read_text(), re.M)
+    except OSError:
+        return None
+    if not total:
+        return None
+    budget = int(int(total[1]) * 1024 * MEMORY_SHARE)
+    try:
+        own = re.search(r"^0::/(.*)$", (proc / "self" / "cgroup").read_text(), re.M)
+    except OSError:
+        own = None
+    if own:
+        group = cgroups / own[1].strip()
+        for g in (group, *group.parents):
+            try:
+                budget = min(budget, int((g / "memory.max").read_text()))
+            except (OSError, ValueError):                  # no such file, or "max": no limit here
+                pass
+            if g == cgroups:
+                break
+    return budget // (1024 * 1024)
+
+
+def default_parallel() -> int:
+    """terrain.max_parallel when unset: one worker process per usable core, but no more than the memory budget
+    holds beside the API process (at least 1)."""
+    cores, budget = usable_cores(), memory_budget_mb()
+    return cores if budget is None else max(1, min(cores, (budget - API_MB) // WORKER_MB))
 
 
 def forecast_hours(cfg: dict) -> list[int]:

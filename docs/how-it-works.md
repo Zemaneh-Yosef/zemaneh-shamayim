@@ -245,7 +245,7 @@ Cloudflare's 100 s) and is otherwise answered 503 with `"computing": true` and `
 the answer is the stored file. A computation that fails is reported to the next request, and the one after
 tries again.
 
-The computations run in `terrain.max_parallel` (unset: one per processor core) worker processes, not in the API process. A first horizon
+The computations run in `terrain.max_parallel` (unset: one per processor core, fewer where memory is short) worker processes, not in the API process. A first horizon
 is CPU-bound Python and numpy for seconds to minutes, and the API process answers every request in threads
 that share one GIL, so a few first horizons at once (as right after a launch) would otherwise slow every other
 reply, cached ones too. The API's thread for a computation only waits for a worker's result.
