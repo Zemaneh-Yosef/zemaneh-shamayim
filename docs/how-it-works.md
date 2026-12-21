@@ -251,8 +251,9 @@ that share one GIL, so a few first horizons at once (as right after a launch) wo
 reply, cached ones too. The API's thread for a computation only waits for a worker's result.
 
 * An area's spots are independent, so they are traced on threads where the compiled angle calculation is built
-  (`terrain/kernel.py`, Rust; numpy holds Python's lock, so it gains nothing from them). A computation gets the
-  pool's size divided by the computations under way: all the cores when it is alone, half for the second. The
+  (`terrain/kernel.py`, Rust; numpy holds Python's lock, so it gains nothing from them). Every computation has
+  a thread per core but one, and the workers share a semaphore that lets only that many spots be traced at once, so
+  one core stays free for everything else. The
   answer does not depend on the number (`tests/test_kernel.py`). The compiled code takes the arrays Python holds;
   when a sample needs a tile or fine chunk not loaded yet, it stops, Python loads or builds it as before, and it
   carries on from that direction.

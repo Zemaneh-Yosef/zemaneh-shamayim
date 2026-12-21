@@ -112,6 +112,9 @@ SKADI = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz"
 # "tile" (a merged 1" tile built, dem_layers.Builder), "fine" (a fine chunk built, dem_layers.FineTiles). The
 # server (serve.HorizonTiming) learns from them how long a place's first horizon will take.
 TIMING_LISTENERS: list = []
+# Held while one spot of an area is traced. The server's worker processes share one semaphore here
+# (serve.BuildPool), so that however many threads they have, only so many spots are traced at once.
+SEARCH_GATE = contextlib.nullcontext()
 
 
 def report_timing(kind: str, seconds: float) -> None:
@@ -923,8 +926,9 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     ranges = sun_azimuth_ranges(lat, angle_deg_fn(tiles, cands, grounds + eye, ds_coarse, floor))
 
     def trace(spot):
-        return horizon_for_point(tiles, spot[0], spot[1], eye=eye, min_km=min_km, max_km=max_km, az_ranges=ranges,
-                                 floor=floor)
+        with SEARCH_GATE:
+            return horizon_for_point(tiles, spot[0], spot[1], eye=eye, min_km=min_km, max_km=max_km,
+                                     az_ranges=ranges, floor=floor)
 
     pool = ThreadPoolExecutor(min(threads, len(cands))) if threads > 1 and _compiled(tiles) else None
     full = []

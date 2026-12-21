@@ -106,7 +106,7 @@ from zemaneh_shamayim.terrain.server_terrain import ServerTerrain
 from zemaneh_shamayim.terrain import terrain_tiles
 from zemaneh_shamayim.terrain import cesium_terrain
 from zemaneh_shamayim.weather.climatology import ClimGrid, build_profile, clim_dir
-from zemaneh_shamayim.common import ROOT, Cycle, DiskFloor, destination, gfs_dir, load_config, load_npy, solar_date, sun_event, write_json_atomic
+from zemaneh_shamayim.common import ROOT, Cycle, DiskFloor, destination, gfs_dir, load_config, load_npy, solar_date, sun_event, usable_cores, write_json_atomic
 
 log = logging.getLogger("serve")
 
@@ -1238,7 +1238,9 @@ class BuildPool:
         self.executor: concurrent.futures.ProcessPoolExecutor | None = None
         self.events = None
         self.tasks = 0
-        self.searching = 0                                # horizon computations handed to the workers, not done
+        # spots traced at once by all the workers together: every core but one, which stays free for the API
+        # process's own requests and whatever else the machine runs
+        self.search_cores = max(1, usable_cores() - 1)
         self.fine_running: dict[tuple, concurrent.futures.Future] = {}   # box -> fine_version under way
 
     def next_task(self) -> int:
@@ -1254,7 +1256,9 @@ class BuildPool:
                     threading.Thread(target=self._relay, name="horizon-events", daemon=True).start()
                 self.executor = concurrent.futures.ProcessPoolExecutor(
                     self.size, mp_context=self.ctx, initializer=_worker_init,
-                    initargs=(self.cfg, self.events, logging.getLogger().getEffectiveLevel()))
+                    # a new semaphore with each pool: a worker that died may have left the old one held
+                    initargs=(self.cfg, self.events, logging.getLogger().getEffectiveLevel(),
+                              self.ctx.BoundedSemaphore(self.search_cores)))
                 log.info("horizon worker pool: %d processes (%s)", self.size, self.ctx.get_start_method())
             return self.executor
 
@@ -1266,17 +1270,10 @@ class BuildPool:
                 log.exception("horizon worker event")
 
     def run(self, task: int, p: dict) -> tuple[bytes, bool, float | None]:
-        """Horizons._produce(p) in a worker: (body, partial, compute_s), once it is done. An area's spots are
-        traced on the worker's share of the cores (kernel.py): all of them when nothing else is being computed,
-        half for the second computation, and so on. Threads beyond the cores only take turns."""
-        with self.lock:
-            self.searching += 1
-            threads = max(1, self.size // self.searching)
-        try:
-            return self._call(_worker_build, task, p, threads)
-        finally:
-            with self.lock:
-                self.searching -= 1
+        """Horizons._produce(p) in a worker: (body, partial, compute_s), once it is done. Each computation has
+        a thread for every core an area's spots may use (kernel.py); the workers' shared semaphore
+        (terrain.SEARCH_GATE) lets only that many spots be traced at once, however many computations there are."""
+        return self._call(_worker_build, task, p, self.search_cores)
 
     def fine_version(self, box: tuple[float, float, float, float]) -> str | None:
         """FineTiles.version(*box) in a worker (building the chunks missing there), once it is done; asked again
@@ -1324,10 +1321,11 @@ class BuildPool:
 _WORKER: dict = {}                                 # in a worker process: its Horizons, queue, current task
 
 
-def _worker_init(cfg: dict, events, level: int) -> None:
+def _worker_init(cfg: dict, events, level: int, gate) -> None:
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s [horizon worker %(process)d] %(message)s")
     _WORKER.update(horizons=Horizons(cfg, worker=True), events=events, job=None, task=None)
     terrain.TIMING_LISTENERS.append(_worker_timing)
+    terrain.SEARCH_GATE = gate
 
 
 def _worker_timing(kind: str, seconds: float) -> None:
