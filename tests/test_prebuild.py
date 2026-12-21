@@ -81,6 +81,12 @@ def api_part(tmp: Path):
         check(len(before) == len(asked), f"{len(asked)} horizons in the cache")
         (hdir / "broken.json.gz").write_bytes(b"not gzip")
         qs = prebuild.demand(hdir, cfg)
+        access = tmp / "access.log"                        # the official area, asked for by two visitors
+        access.write_text("".join(f'{ip} - - [-] "GET /v1/horizon?{asked["an official area (as the website asks)"]} '
+                                  'HTTP/1.1" 200 1 "-" "-"\n' for ip in ("1.1.1.1", "2.2.2.2")))
+        ordered = prebuild.demand(hdir, cfg, [access])
+        check(ordered[0].get("area") == "auto" and sorted(map(str, ordered)) == sorted(map(str, qs)),
+              "with the access log, the area visitors asked for goes first, and nothing is lost")
         check(len(qs) == len(asked), "every one read back (the broken file skipped)")
         aq = [q for q in qs if q.get("area")]
         check(len(aq) == 1 and aq[0]["area"] == "auto" and aq[0]["grid_m"] == "1500",
@@ -194,6 +200,20 @@ def progress_part():
     check(prebuild.fmt_duration(59) == "59 s" and prebuild.fmt_duration(3725) == "1 h 02 min", "durations read plainly")
 
 
+def popular_part(cfg: dict, tmp: Path):
+    print("6. the most requested places first")
+    line = '%s - - [21/Dec/2026:19:00:00 +0100] "GET /sky/v1/horizon?%s HTTP/1.1" 503 90 "-" "app"\n'
+    log_ = tmp / "access.log"
+    log_.write_text(line % ("1.1.1.1", "lat=31.5&lon=35.5") + line % ("1.1.1.1", "lat=31.5&lon=35.5") * 5
+                    + line % ("2.2.2.2", "lat=31.6&lon=35.6") + line % ("3.3.3.3", "lat=31.6&lon=35.6&eye=2")
+                    + 'junk\n')
+    with gzip.open(tmp / "access.log.2.gz", "wt") as fh:
+        fh.write(line % ("4.4.4.4", "bbox=31.4,35.6,31.41,35.61&grid_m=500"))
+    got = prebuild.visitors([log_, tmp / "access.log.2.gz", tmp / "absent.log"], cfg, None)
+    check(got == {("point", 31.5, 35.5): 1, ("point", 31.6, 35.6): 2, ("box", 31.4, 35.6, 31.41, 35.61): 1},
+          f"each address once for a place; gzipped logs read; a missing one left out ({got})")
+
+
 def main():
     cfg = load_config(str(HERE / "does-not-exist.json"))
     with tempfile.TemporaryDirectory() as d:
@@ -204,6 +224,8 @@ def main():
         areas_part(cfg, Path(d))
     with tempfile.TemporaryDirectory() as d:
         dry_run_part(Path(d))
+    with tempfile.TemporaryDirectory() as d:
+        popular_part(cfg, Path(d))
     print("all ok")
 
 

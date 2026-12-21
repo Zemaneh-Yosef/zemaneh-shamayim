@@ -574,6 +574,9 @@ sudo -u zmanim-sky nohup deploy/prebuild.sh --region-areas > prebuild.log 2>&1 &
 sudo -u zmanim-sky deploy/prebuild.sh --dry-run                                    # only say what it would do
 ```
 
+`--popular /var/log/nginx/access.log /var/log/nginx/access.log.1` does the places the most visitors have asked for
+first (the service user needs to read the logs: with `systemd-run`, add `-p SupplementaryGroups=adm`).
+
 * **Where**: the *demand*, every horizon in the API's cache (`<data_dir>/horizons`), so the places visitors
   actually asked for, anywhere; the *places*, `deploy/prebuild-places.txt`, the main communities, for a first
   visitor there; the *regions*, `deploy/prebuild-regions.txt`, whole regions (Israel).

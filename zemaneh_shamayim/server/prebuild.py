@@ -28,6 +28,8 @@ What, in this order (each skips what is already done, so a run can be stopped an
                   [default]. The API builds what each needs (tiles, fine chunks, base surfaces) as a request
                   would, terrain.max_parallel at a time, and the answer is then in its cache. For a place
                   visitors use, this alone does all of the above.
+  --popular LOG.. with --horizons: the stored horizons that the web server's access logs show visitors asking
+                  for go first, the most visitors first. The logs are only read; no address is kept.
   --region-areas  with --horizons: also every official area in the regions (Israel: a few thousand, hours of
                   CPU), so a first visit anywhere there is answered at once
   --3d            the 3D view's terrain tiles for the listed places (cesium_terrain.py build): 15-80 min a city,
@@ -44,6 +46,7 @@ import gzip
 import json
 import logging
 import math
+import re
 import subprocess
 import sys
 import threading
@@ -177,15 +180,56 @@ def requery(p: dict, cfg: dict, index) -> dict[str, str] | None:
     return {**aq, **{k: q[k] for k in ("grid_m", "eye", "min_km", "moon") if k in q}}
 
 
-def demand(horizons_dir: Path, cfg: dict) -> list[dict[str, str]]:
+# A horizon request in a web server's access log (nginx's "combined" format): the client's address, the query.
+LOGGED = re.compile(r'^(\S+) [^"]*"GET [^" ]*/v1/horizon\?([^" ]+) ')
+
+
+def place_key(lat: float, lon: float, bbox) -> tuple:
+    """What a logged request and a stored horizon of the same place share: the box, else the point."""
+    return ("box", *(round(v, 5) for v in bbox)) if bbox else ("point", round(lat, 5), round(lon, 5))
+
+
+def visitors(logs: list[Path], cfg: dict, index) -> dict[tuple, int]:
+    """{place_key: how many client addresses asked for it} in the access logs (.gz ones too). An address counts
+    once for a place, however often it asked again while the answer was being computed. A log that can't be
+    read is said and left out."""
+    from zemaneh_shamayim.server import serve  # noqa: PLC0415
+    asked: dict[str, set[str]] = {}                       # query string -> addresses
+    for path in logs:
+        try:
+            with (gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    m = LOGGED.match(line)
+                    if m:
+                        asked.setdefault(m[2], set()).add(m[1])
+        except (OSError, EOFError) as e:
+            log.warning("couldn't read %s (%s): left out of the order", path, e)
+    places_: dict[tuple, set[str]] = {}
+    for query, who in asked.items():
+        q = urllib.parse.parse_qs(query)
+        try:
+            bbox = [float(v) for v in q["bbox"][0].split(",")] if "bbox" in q else None
+            lat, lon = (float(q["lat"][0]), float(q["lon"][0])) if "lat" in q else (0.0, 0.0)
+            if "area" in q and index is not None:          # the same area, and box, as the server picks
+                run = serve.resolve_area(index, cfg, q)[0]
+                if "bbox" in run:
+                    bbox = [float(v) for v in run["bbox"][0].split(",")]
+        except (ValueError, KeyError, IndexError):
+            continue                                       # not a query the server would have answered
+        places_.setdefault(place_key(lat, lon, bbox), set()).update(who)
+    return {k: len(who) for k, who in places_.items()}
+
+
+def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None) -> list[dict[str, str]]:
     """Every horizon in the server's cache, as the query that asks for it again (one per distinct query: the same
-    place under an old and a new key is asked for once)."""
+    place under an old and a new key is asked for once). With access logs, the places the most visitors asked
+    for come first (visitors); the others follow in the files' order."""
     from zemaneh_shamayim.server import serve  # noqa: PLC0415
     index = areas.AreaIndex(serve.areas_path(cfg))
     index.refresh()
     if index.stamp is None:
         index = None
-    seen, out, bad, gone = set(), [], 0, 0
+    seen, out, keys, bad, gone = set(), [], [], 0, 0
     files = sorted(horizons_dir.glob("*.json.gz"))
     log.info("reading the %d horizons in the cache (a few minutes)", len(files))
     progress = Progress("cache read", len(files))
@@ -206,11 +250,18 @@ def demand(horizons_dir: Path, cfg: dict) -> list[dict[str, str]]:
         if key not in seen:
             seen.add(key)
             out.append(q)
+            keys.append(place_key(p["lat"], p["lon"], p["bbox"]))
     progress.step(len(files), f"; {len(out)} distinct places")
     if bad:
         log.info("%d cached files couldn't be read (skipped)", bad)
     if gone:
         log.info("%d cached areas' horizons whose area isn't in areas.sqlite any more (skipped)", gone)
+    if logs:
+        count = visitors(logs, cfg, index)
+        order = sorted(range(len(out)), key=lambda i: -count.get(keys[i], 0))   # stable: ties keep their order
+        log.info("%d of these are in the access logs: they go first, the most visitors first",
+                 sum(1 for k in keys if k in count))
+        out = [out[i] for i in order]
     return out
 
 
@@ -359,6 +410,8 @@ def main(argv=None) -> int:
     ap.add_argument("--example", action="store_true", help="--fine with config.example.json's fine sources")
     ap.add_argument("--api", help="the running API (default http://127.0.0.1:<api.port>)")
     ap.add_argument("--parallel", type=int, help="horizons asked for at once (default terrain.max_parallel)")
+    ap.add_argument("--popular", nargs="+", type=Path, metavar="LOG",
+                    help="with --horizons: the web server's access logs, to do the most requested places first")
     ap.add_argument("--dry-run", action="store_true", help="only say what would be done")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -399,7 +452,7 @@ def main(argv=None) -> int:
     if a.horizons:
         groups: list[tuple[str, list[dict[str, str]]]] = []
         if not a.only:
-            groups.append(("asked for before (the server's cache)", demand(Path(cfg["data_dir"]) / "horizons", cfg)))
+            groups.append(("asked for before (the server's cache)", demand(Path(cfg["data_dir"]) / "horizons", cfg, a.popular)))
         groups.append(("the listed places' areas", [{"lat": f"{p['lat']:.5f}", "lon": f"{p['lon']:.5f}", "area": "auto"}
                                                     for p in listed]))
         if a.region_areas:
