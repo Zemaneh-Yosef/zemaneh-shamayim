@@ -36,6 +36,7 @@ from zemaneh_shamayim.terrain import dem_layers, terrain, terrain_base
 
 log = logging.getLogger("migrate")
 
+RECYCLE = 25                 # items a worker process does before a new one takes its place (--recycle)
 SAMPLES = 4                  # markers of each kind built the normal way before the rest are linked
 TILE = re.compile(r"([NS])(\d{2})([EW])(\d{3})\.(npy|plain|sea)$")
 CHUNK = re.compile(r"([ns])(\d{4})([ew])(\d{4})\.(npy|none)$")
@@ -147,10 +148,11 @@ def _surface(item) -> str | None:
 
 
 def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, nice: int,
-             every_s: float = 30.0, restarts: int = 5) -> list[tuple]:
+             every_s: float = 30.0, restarts: int = 5, recycle: int | None = None) -> list[tuple]:
     """fn(item) for every item, `jobs` processes at once, with progress lines; [(item, error)] of those that failed.
     A process that dies (killed, out of memory) takes the pool with it: the items not finished go round again in a
-    new pool, up to `restarts` times, then fail."""
+    new pool, up to `restarts` times, then fail. With `recycle`, a process is replaced by a new one after that many
+    items, so the memory a long-lived worker accumulates (open files, GDAL's caches, fragmentation) is given back."""
     if not items:
         return []
     failed: list[tuple] = []
@@ -163,7 +165,8 @@ def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, n
         if not todo:
             break
         pool = concurrent.futures.ProcessPoolExecutor(max(1, min(jobs, len(todo))), mp_context=ctx,
-                                                      initializer=init, initargs=(config, nice))
+                                                      initializer=init, initargs=(config, nice),
+                                                      max_tasks_per_child=recycle or None)
         broken = clean = False
         try:
             futures = {pool.submit(fn, it): it for it in todo}
@@ -199,6 +202,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=None, help="config.json (default: in the repository folder)")
     ap.add_argument("--jobs", type=int, default=None, help="processes at once (default: one per usable core)")
+    ap.add_argument("--recycle", type=int, default=RECYCLE,
+                    help="replace each worker process after this many tiles / chunks / surfaces, to give back the "
+                         "memory it has gathered (0: never)")
     ap.add_argument("--nice", type=int, default=10, help="lower priority for the workers, so the API stays quick (0: none)")
     ap.add_argument("--dry-run", action="store_true", help="only count what would be done")
     ap.add_argument("--no-link", action="store_true", help="build the markers too, rather than link them")
@@ -281,17 +287,18 @@ def main(argv=None) -> int:
 
     if "tiles" in do and tiles_todo:
         log.info("merged tiles: %d, %d at a time", len(tiles_todo), jobs)
-        failed += [("tile", k, e) for k, e in run_pool("tiles", _tile, tiles_todo, jobs, _terrain_init, a.config, a.nice)]
+        failed += [("tile", k, e) for k, e in run_pool("tiles", _tile, tiles_todo, jobs, _terrain_init, a.config, a.nice,
+                                                              recycle=a.recycle)]
     if "fine" in do and chunks_todo:
         log.info("fine chunks: %d, %d at a time", len(chunks_todo), jobs)
         failed += [("fine chunk", k, e) for k, e in run_pool("fine chunks", _chunk, chunks_todo, jobs, _terrain_init,
-                                                              a.config, a.nice)]
+                                                              a.config, a.nice, recycle=a.recycle)]
     if "surfaces" in do:
         surfaces = surface_todo(cfg, data, new_layers, a.from_base, old_layers)
         if surfaces:
             log.info("base surfaces: %d, %d at a time", len(surfaces), jobs)
             failed += [("surface", k, e) for k, e in run_pool("surfaces", _surface, surfaces, jobs, _surface_init,
-                                                              a.config, a.nice)]
+                                                              a.config, a.nice, recycle=a.recycle)]
     for kind, k, e in failed[:50]:
         log.warning("failed: %s %s: %s", kind, k, e)
     if failed:

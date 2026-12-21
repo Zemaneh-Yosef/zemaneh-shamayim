@@ -159,11 +159,12 @@ def main() -> int:
 
         # --no-link builds the markers too
         newer = config(tmp, "-c")
-        rc = migrate.main(["--config", str(newer), "--jobs", "2", "--nice", "0", "--no-link", "--only", "tiles"])
+        rc = migrate.main(["--config", str(newer), "--jobs", "2", "--nice", "0", "--no-link", "--recycle", "1",
+                           "--only", "tiles"])
         layers_c = dem_layers.layers_dir(load_config(str(newer)))
         check(rc == 0 and len(list(layers_c.glob("*.sea"))) == 6 and not any(
             os.path.samefile(p, old_layers / p.name) for p in layers_c.glob("*.sea") if (old_layers / p.name).exists()),
-            "--no-link: the markers are built, none linked")
+            "--no-link: the markers are built, none linked (every worker replaced after one item: --recycle 1)")
 
         # base surfaces: the old folder's names give (node, width) pairs the new folder lacks
         c = json.loads(new_cfg.read_text())
