@@ -1,0 +1,34 @@
+[Unit]
+Description=Open-Meteo's API on our own copy of its forecasts (for the website; 127.0.0.1:8792, behind nginx)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=open-meteo
+WorkingDirectory=/var/lib/open-meteo/rootfs/app
+Environment=DATA_DIRECTORY=/var/lib/open-meteo/local/
+# what isn't in the copy (past years, haze's details) is read from Open-Meteo's public storage and cached
+Environment=REMOTE_DATA_DIRECTORY=https://openmeteo.s3.amazonaws.com/data/
+Environment=CACHE_SIZE=2GB
+Environment=REMOTE_DATA_MAX_CONCURRENT_FETCHES=96
+Environment=REMOTE_DATA_HTTP_CONNECTIONS=128
+Environment=ICU_TIMEZONE_FILES_DIR=/var/lib/open-meteo/rootfs/usr/share/zoneinfo-icu/44/le
+ExecStart=/var/lib/open-meteo/rootfs/lib64/ld-linux-x86-64.so.2 --library-path /var/lib/open-meteo/rootfs/lib/x86_64-linux-gnu:/var/lib/open-meteo/rootfs/usr/lib/x86_64-linux-gnu:/var/lib/open-meteo/rootfs/usr/lib/swift/linux /var/lib/open-meteo/rootfs/app/openmeteo-api serve --env production --hostname 127.0.0.1 --port 8792
+Restart=on-failure
+RestartSec=5
+# the terrain server comes first on this machine
+MemoryMax=1G
+MemorySwapMax=0
+OOMScoreAdjust=500
+CPUWeight=50
+TasksMax=200
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/open-meteo
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+[Unit]
+Description=Open-Meteo: download the models with a new run (refresh.sh)
+
+[Service]
+Type=oneshot
+User=open-meteo
+Environment=OPEN_METEO_HOME=/var/lib/open-meteo
+ExecStart=/var/lib/open-meteo/bin/refresh.sh
+TimeoutStartSec=2h
+MemoryMax=1G
+MemorySwapMax=0
+OOMScoreAdjust=1000
+Nice=10
+CPUWeight=20
+IOWeight=20
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/open-meteo
+ProtectHome=true
+PrivateTmp=true
