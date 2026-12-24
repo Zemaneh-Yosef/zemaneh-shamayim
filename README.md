@@ -44,6 +44,7 @@ horizon, the air the sunlight bends through, and how bright the night sky is.
 | `/v1/area` | the official municipality or neighbourhood containing a point |
 | `/v1/light-pollution` | sky brightness from the World Atlas, brought forward to today, for when the stars become visible |
 | `/v1/haze-calibration` | a factor correcting the CAMS haze forecast at a place, from NASA's AERONET measurements |
+| `/v1/elevation` | ground heights at up to 100 points, 0 over the sea, in the form of Open-Meteo's elevation API; only from terrain already on the server |
 | `/v1/climate-envelope` | the range of near-surface air a place's 5° cell has in each month (NOAA reanalysis), for the website's guardrails |
 | `/v1/terrain-tiles/{z}/{x}/{y}.png` | the same terrain as web-map tiles |
 | `/v1/cesium-terrain/layer.json`, `/{z}/{x}/{y}.terrain` | the same terrain in Cesium's format (quantized-mesh, with surface normals), for the website's 3D horizon view |
@@ -158,6 +159,7 @@ The code is the `zemaneh_shamayim` package, one folder per domain. Every module 
 | `server_terrain.py` | the terrain the server and `make_horizon.py` share, built from the config |
 | `make_horizon.py` | `/v1/horizon` from the command line, from the server's terrain |
 | `terrain_tiles.py`, `cesium_terrain.py` | the terrain as web-map tiles and as Cesium quantized-mesh, for the 3D view |
+| `elevation.py` | ground heights at a list of points, and which are sea (`/v1/elevation`) |
 | `fetch_deltadtm.py` | mirrors DeltaDTM tiles out of 4TU's zips |
 | **`areas/`** | |
 | `areas.py`, `build_areas.py` | official areas: the lookup, and building `areas.sqlite` for the whole world |
@@ -804,6 +806,7 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | test | checks |
 |---|---|
 | `test_e2e.py` | the forecast pipeline on synthetic GRIB files shaped like the grib filter's output, the API, and a region added to a stored cycle (the others kept, not fetched again) |
+| `test_elevation.py` | `/v1/elevation`: sea floor and tidal water are 0, polders and listed depressions keep their heights, low land is never 0, null for a tile that isn't here, nothing downloaded or built, 400 for a bad list |
 | `test_backfill.py` | the backfill against a local fake of the AWS archive (byte ranges, the pre-2021 layout, cropping, weighting, no double counting with the fetcher) |
 | `test_climatology.py` | the NOAA climatology build on synthetic NetCDF files laid out like NOAA's (the 1991–2020 means and the rolling window of yearly files, including an unfinished year, a leap year and the stored yearly summaries), your own archive, and date ranges across all three sources |
 | `test_follow_terrain.py` | columns moved onto the real ground (heights, pressures, depressions and offshore depths, the fade) |

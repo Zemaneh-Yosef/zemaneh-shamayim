@@ -12,6 +12,7 @@
     GET /v1/climate-envelope?lat=40.71&lon=-74.01
     GET /v1/terrain-tiles/{z}/{x}/{y}.png   (Terrarium-encoded heights for the website's 3D horizon view)
     GET /v1/cesium-terrain/layer.json, /v1/cesium-terrain/{z}/{x}/{y}.terrain   (the same in Cesium's quantized-mesh)
+    GET /v1/elevation?latitude=31.77,31.5&longitude=35.23,34.2   (ground heights, 0 only over the sea)
     GET /v1/status
 
 With api.follow_terrain on (off by default: it made the fit to Rabbi Druk's sunrises worse), each column's
@@ -67,6 +68,9 @@ place's monthly normals did not download. Built by climate_envelope.py (fetch_gf
 website's 3D view and the app's sunrise countdown show the same terrain; 404 where the server doesn't have it (the
 clients then use AWS's tiles), with "pending": true where it will once horizons nearby bring the data.
 
+/v1/elevation answers up to 100 points like Open-Meteo's elevation API, from the terrain already here (elevation.py);
+null where a point's tile isn't.
+
 Run behind nginx (or any reverse proxy) for TLS. Standard library only, plus numpy (and rasterio for
 /v1/light-pollution).
 """
@@ -98,6 +102,7 @@ from zemaneh_shamayim.server import cdn
 from zemaneh_shamayim.weather import climate_envelope
 from zemaneh_shamayim.weather import climatology
 from zemaneh_shamayim.terrain import dem_layers
+from zemaneh_shamayim.terrain import elevation
 from zemaneh_shamayim.weather import haze_calibration
 from zemaneh_shamayim.light import light_pollution
 from zemaneh_shamayim.terrain import terrain
@@ -639,6 +644,9 @@ class Horizons:
         self.map_tiles = terrain_tiles.TerrainTiles(
             self.tiles, local, data / "terrain-tiles",
             f"{self.dem or 'srtm'}-{self.fine['sig'] if self.fine else 'nofine'}", layered_dir if self.dem else None)
+        # heights at points (/v1/elevation), also only from data already here: a tile per degree the light's path crosses
+        self.point_tiles = terrain.Tiles(folder, None, user_agent=ua, layered_dir=layered_dir)
+        self.geoid_sources = elevation.geoid_sources(dem_layers.enabled_sources(t.get("layers")))
         # and in Cesium's own format (quantized-mesh) for the 3D view; its fine data only where it is on disk
         own = terrain.Tiles(folder, None, max_in_memory=4, user_agent=ua, layered_dir=layered_dir)
         self.cesium = cesium_terrain.CesiumTerrain(
@@ -655,7 +663,7 @@ class Horizons:
         self.max_jobs = max(1, int(t.get("max_jobs", 100)))
         self.disk = DiskFloor(data, t.get("min_free_gb", 2.0))
         self.cesium.disk_low = self.cesium.aws.disk_low = self.disk.low
-        for tl in (self.tiles, local, own):          # no unpacked .npy copies past the floor either
+        for tl in (self.tiles, local, own, self.point_tiles):          # no unpacked .npy copies past the floor either
             tl.disk_low = self.disk.low
         self.timing = HorizonTiming(data / "horizon-timing.json", layered_dir if self.dem else None)
         self.jobs: dict[str, dict] = {}          # key -> the computation under way (or just failed)
@@ -1720,6 +1728,7 @@ class Handler(BaseHTTPRequestHandler):
         "/v1/haze-calibration": "get_haze_calibration",
         "/v1/climate-envelope": "get_climate_envelope",
         "/v1/area": "get_area",
+        "/v1/elevation": "get_elevation",
         "/v1/status": "get_status",
         "/v1/path-profiles": "get_path_profiles",
     }
@@ -1837,6 +1846,13 @@ class Handler(BaseHTTPRequestHandler):
         if a is None:
             return self.send_json(404, {"area": None, "error": "no official area contains this point"})
         return self.send_json(200, {"area": areas.public(a, want_outline(q))}, cache_s=86400, tags=("areas",))
+
+    def get_elevation(self, path: str, q: dict) -> None:
+        h = self.horizons
+        heights = elevation.heights(h.point_tiles, elevation.query_points(q), h.geoid_sources)
+        # a point without a height gets one once horizons nearby bring its tile
+        return self.send_json(200, {"elevation": heights}, cache_s=3600 if None in heights else 30 * 86400,
+                              tags=("terrain",))
 
     def get_status(self, path: str, q: dict) -> None:
         self.store.refresh()

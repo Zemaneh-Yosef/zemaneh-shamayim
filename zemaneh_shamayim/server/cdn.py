@@ -11,7 +11,7 @@ which cannot. stale-if-error lets the CDN keep serving the last good answer whil
 also carries a Cache-Tag (Cloudflare strips it before the browser) naming what it was made from, so a change
 purges just those answers:
 
-    terrain   horizons, terrain versions, terrain tiles, Cesium terrain
+    terrain   horizons, terrain versions, terrain tiles, Cesium terrain, /v1/elevation
     areas     /v1/area, and the area=auto answers (horizons, terrain versions, light pollution)
     weather   /v1/path-profiles
     lightpol  /v1/light-pollution
