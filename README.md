@@ -742,7 +742,8 @@ A modest VPS is enough: the server mostly needs disk and bandwidth, not CPU.
   `terrain.max_parallel` worker processes (unset: one per core, fewer where memory is short) use a core each and
   their own tiles in memory
   (up to 2.4 GB each seen on a busy server, beside 3.8 GB for the API process). Unset, the number is held to what
-  fits in 75% of the machine's memory, or in the service's own limit if that is lower (Linux only).
+  fits in 75% of the machine's memory, or in the service's own limit if that is lower (Linux only). Workers unused
+  for `terrain.worker_idle_s` (600 s) are shut down, which gives their memory back.
 
 </details>
 

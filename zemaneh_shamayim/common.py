@@ -94,6 +94,8 @@ DEFAULT_CONFIG = {
                                   # them (each keeps its own tiles in memory). None: one per core, or fewer
                                   # where memory holds fewer (default_parallel)
         "worker_processes": True, # False: compute in the API process's threads (tests); they then share its GIL
+        "worker_idle_s": 600.0,   # the worker processes are shut down (their memory given back) after this long with
+                                  # nothing to compute; the next new place starts them again (~0.5 s). 0: never
         "answer_within_s": 45.0,  # a horizon not ready by then (a place's first: tiles to build) is answered
                                   # 503 {"computing": true, "retryAfterS"} and carries on in the background
         "max_waiting": None,      # requests that may wait (answer_within_s) for a computation at once; more are
@@ -242,6 +244,16 @@ def load_config(path: str | None = None) -> dict:
     if not cfg["terrain"].get("max_parallel"):
         cfg["terrain"]["max_parallel"] = default_parallel()
     return cfg
+
+
+def trim_memory() -> bool:
+    """Hands memory this process has freed back to the system (glibc's malloc_trim: its allocator otherwise keeps
+    it, for each thread arena apart); True if any was. Nothing in use is touched. Does nothing without glibc."""
+    import ctypes
+    try:
+        return bool(ctypes.CDLL(None).malloc_trim(0))
+    except (OSError, AttributeError, TypeError):           # musl, macOS; Windows has no CDLL(None)
+        return False
 
 
 def usable_cores() -> int:

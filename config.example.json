@@ -67,6 +67,7 @@
     "min_grid_m": 50.0,
     "max_parallel": null,
     "worker_processes": true,
+    "worker_idle_s": 600,
     "answer_within_s": 45.0,
     "tile_answer_within_s": 8.0,
     "max_waiting": null,

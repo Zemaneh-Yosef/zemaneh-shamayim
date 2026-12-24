@@ -106,12 +106,14 @@ from zemaneh_shamayim.terrain.server_terrain import ServerTerrain
 from zemaneh_shamayim.terrain import terrain_tiles
 from zemaneh_shamayim.terrain import cesium_terrain
 from zemaneh_shamayim.weather.climatology import ClimGrid, build_profile, clim_dir
-from zemaneh_shamayim.common import ROOT, Cycle, DiskFloor, destination, gfs_dir, load_config, load_npy, solar_date, sun_event, usable_cores, write_json_atomic
+from zemaneh_shamayim.common import ROOT, Cycle, DiskFloor, destination, gfs_dir, load_config, load_npy, solar_date, sun_event, trim_memory, usable_cores, write_json_atomic
 
 log = logging.getLogger("serve")
 
 # gzip level for answers made per request: 6 is within a few percent of 9's size at a fraction of its time
 GZIP_LEVEL = 6
+# areas' answers kept in memory (Horizons.with_extra), bytes in all
+EXTRA_CACHE_BYTES = 64 * 2 ** 20
 
 
 def public_error(msg: str, cfg: dict) -> str:
@@ -444,8 +446,13 @@ def path_profiles(store: Store, lat: float, lon: float, start, days: int, ground
             "sources": {k: v for k, v in about.items() if k in used}, "events": events}
 
 
+def etag_tag(raw: bytes) -> str:
+    return hashlib.sha1(raw).hexdigest()[:20]
+
+
 class TTLCache:
-    """At most `size` answers, each kept `ttl_s` seconds (least recently used dropped first). Thread-safe."""
+    """At most `size` answers, each kept `ttl_s` seconds (least recently used dropped first). An expired one goes
+    with the next put() or expire(), asked for again or not. Thread-safe."""
 
     def __init__(self, size: int = 256, ttl_s: float = 600.0):
         self.size, self.ttl_s = max(0, int(size)), float(ttl_s)
@@ -466,11 +473,18 @@ class TTLCache:
     def put(self, key, value) -> None:
         if not self.size:
             return
+        self.expire()
         with self.lock:
             self.items[key] = (time.monotonic(), value)
             self.items.move_to_end(key)
             while len(self.items) > self.size:
                 self.items.popitem(last=False)
+
+    def expire(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            for key in [k for k, (at, _) in self.items.items() if now - at > self.ttl_s]:
+                del self.items[key]
 
 
 class HorizonPending(Exception):
@@ -646,7 +660,9 @@ class Horizons:
         self.timing = HorizonTiming(data / "horizon-timing.json", layered_dir if self.dem else None)
         self.jobs: dict[str, dict] = {}          # key -> the computation under way (or just failed)
         self.jobs_lock = threading.Lock()
-        self.pool = BuildPool(cfg, int(t["max_parallel"]), self._event) if t.get("worker_processes", True) else None
+        self.pool = BuildPool(
+            cfg, int(t["max_parallel"]), self._event, idle_s=float(t.get("worker_idle_s") or 0),
+            on_retired=trim_memory) if t.get("worker_processes", True) else None
         self.live: dict[int, dict] = {}          # BuildPool task -> its job, for the workers' progress events
 
     def params(self, q: dict, max_bbox_km: float | None = None) -> dict:
@@ -726,8 +742,9 @@ class Horizons:
         out = gzip.compress(raw[:-1] + sep + tail[1:].encode(), GZIP_LEVEL, mtime=0)
         with self.extra_lock:
             self.extra_cache[key] = out
-            while len(self.extra_cache) > 256:          # ~256 areas' answers, a few tens of MB at most
-                self.extra_cache.popitem(last=False)
+            held = sum(map(len, self.extra_cache.values()))
+            while held > EXTRA_CACHE_BYTES or len(self.extra_cache) > 256:
+                held -= len(self.extra_cache.popitem(last=False)[1])
         return out
 
     def fine_version(self, p: dict) -> str | None:
@@ -1228,10 +1245,20 @@ class BuildPool:
     downloaded or built by one process at a time: terrain.file_lock). Workers report progress on a queue that a
     thread here hands to on_event(task, kind, seconds): each timing measured (for HorizonTiming), and "search"
     when the search proper starts. A worker that dies (killed, out of memory) fails the computations under way
-    with a RuntimeError (503; the next request tries again) and the pool is started anew."""
+    with a RuntimeError (503; the next request tries again) and the pool is started anew.
 
-    def __init__(self, cfg: dict, size: int, on_event):
+    A worker keeps the memory its computations gathered, so after idle_s seconds with no call under way the pool
+    is retired: its processes end, on_retired() is called, and the next call starts a new pool. idle_s 0: never.
+    A call is counted (busy) under the same lock that takes the executor, and the pool is retired only at
+    busy 0 by taking the executor away under that lock: no call can be given an executor being shut down."""
+
+    STOP_S = 60.0                                          # a worker not ended this long after a retirement is killed
+
+    def __init__(self, cfg: dict, size: int, on_event, idle_s: float = 0.0, on_retired=None):
         self.cfg, self.size, self.on_event = cfg, max(1, size), on_event
+        self.idle_s, self.on_retired = idle_s, on_retired
+        self.busy, self.last_used = 0, 0.0                 # calls under way; when the last one ended (monotonic)
+        self.watching = False                              # a thread is waiting to retire the pool
         methods = multiprocessing.get_all_start_methods()
         self.ctx = multiprocessing.get_context("forkserver" if "forkserver" in methods else "spawn")
         self.lock = threading.Lock()
@@ -1249,6 +1276,7 @@ class BuildPool:
             return self.tasks
 
     def _start(self) -> concurrent.futures.ProcessPoolExecutor:
+        """The pool for one call, started if there is none; the call counts as under way until _done()."""
         with self.lock:
             if self.executor is None:
                 if self.events is None:
@@ -1260,7 +1288,48 @@ class BuildPool:
                     initargs=(self.cfg, self.events, logging.getLogger().getEffectiveLevel(),
                               self.ctx.BoundedSemaphore(self.search_cores)))
                 log.info("horizon worker pool: %d processes (%s)", self.size, self.ctx.get_start_method())
+            if self.idle_s > 0 and not self.watching:
+                threading.Thread(target=self._watch, name="horizon-idle", daemon=True).start()
+                self.watching = True
+            self.busy += 1                         # last: nothing above may fail and leave it counted
             return self.executor
+
+    def _done(self) -> None:
+        with self.lock:
+            self.busy -= 1
+            self.last_used = time.monotonic()
+
+    def _watch(self) -> None:
+        """Retires the pool once it has been idle for idle_s (in a thread that lives as long as the pool)."""
+        while True:
+            with self.lock:
+                left = self.idle_s if self.busy else self.last_used + self.idle_s - time.monotonic()
+                if self.executor is None or left <= 0:
+                    ex, self.executor, self.watching = self.executor, None, False
+                    break
+            # a tenth of the idle time while busy: the end of the last call is not signalled here
+            time.sleep(min(left, max(0.01, self.idle_s / 10)))
+        if ex is not None:
+            self._retire(ex)
+
+    def _retire(self, ex: concurrent.futures.ProcessPoolExecutor) -> None:
+        processes = list((getattr(ex, "_processes", None) or {}).values())
+
+        def kill() -> None:
+            for p in processes:
+                if p.is_alive():
+                    log.warning("horizon worker %d did not end; killing it", p.pid)
+                    p.kill()
+        late = threading.Timer(self.STOP_S, kill)
+        late.daemon = True
+        late.start()
+        try:
+            ex.shutdown(wait=True)
+        finally:
+            late.cancel()
+        log.info("horizon worker pool: %d idle processes ended", len(processes))
+        if self.on_retired is not None:
+            self.on_retired()
 
     def _relay(self) -> None:
         while True:
@@ -1305,6 +1374,8 @@ class BuildPool:
             ex.shutdown(wait=False, cancel_futures=True)
             raise RuntimeError("the horizon computation stopped (its worker process died); "
                                "ask again to start it anew") from e
+        finally:
+            self._done()
 
     def processes(self) -> list:
         """The worker processes now running (for tests and logs)."""
@@ -1523,14 +1594,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
 
     def send_body(self, status: int, content_type: str, body: bytes, cache_s: int = 0, tags: tuple[str, ...] = (),
-                  encoding: str | None = None, etag_of: bytes | None = None) -> None:
-        """One answer. A cacheable 200 carries an ETag (of etag_of, else of the body, plus the encoding), and a
+                  encoding: str | None = None, etag_of: bytes | str | None = None) -> None:
+        """One answer. A cacheable 200 carries an ETag (of etag_of, else of the body, plus the encoding; a str
+        etag_of is the hash itself, made before by etag_tag), and a
         request whose If-None-Match names it gets 304 with no body: a browser past its max-age, or the CDN,
         revalidates a horizon (~50-300 KB) or a tile for the price of its headers. Vary: Accept-Encoding where the
         body depends on it."""
         etag = None
         if status == 200 and cache_s:
-            tag = hashlib.sha1(body if etag_of is None else etag_of).hexdigest()[:20]
+            tag = etag_of if isinstance(etag_of, str) else etag_tag(body if etag_of is None else etag_of)
             etag = f'"{tag}-{encoding}"' if encoding and etag_of is not None else f'"{tag}"'
             match = self.headers.get("If-None-Match") or ""
             if etag in (t.strip().removeprefix("W/") for t in match.split(",")) or match.strip() == "*":
@@ -1802,19 +1874,22 @@ class Handler(BaseHTTPRequestHandler):
         if want_ens and Handler.ensemble is not None:
             Handler.ensemble.refresh()
         typical = q.get("typical", [""])[0] in ("1", "true")
-        body = self.cached_profiles(round(lat, 4), round(lon, 4), start, days, ground, want_ens, typical)
-        only_clim = body["events"] and all(e["source"] != "forecast" for e in body["events"])
-        return self.send_json(200, body, cache_s=86400 if only_clim else 1800, tags=("weather",))
+        body, tag, cache_s = self.cached_profiles(round(lat, 4), round(lon, 4), start, days, ground, want_ens, typical)
+        gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
+        return self.send_body(200, "application/json", body if gz else gzip.decompress(body), cache_s, ("weather",),
+                              "gzip" if gz else None, etag_of=tag)
 
     def cached_profiles(self, lat: float, lon: float, start: date, days: int, ground, want_ens: bool,
-                        typical: bool) -> dict:
-        """path_profiles(), from the cache when the same data answered the same question already."""
+                        typical: bool) -> tuple[bytes, str, int]:
+        """path_profiles() as (gzip-compressed JSON, the JSON's etag_tag, how many seconds it may be cached), from
+        the cache when the same data answered the same question already. As Python objects a 120-day answer
+        takes ~10 MB (with the ensemble ~80 MB); compressed, under 1 MB (~3 MB)."""
         ens_id = Handler.ensemble.cycle_id if (want_ens and Handler.ensemble is not None) else None
         key = (lat, lon, start, days, want_ens, typical, ground is not None,
                self.store.cycle_id, ens_id, tuple(sorted((k, id(v)) for k, v in self.store.clim.items())))
-        body = Handler.profiles_cache.get(key)
-        if body is not None:
-            return body
+        kept = Handler.profiles_cache.get(key)
+        if kept is not None:
+            return kept
         # pure-Python sampling on this thread (~2 s for a long ensemble request): a few at once, the rest
         # are told to ask again rather than taking every request thread
         if not Handler.profiles_slots.acquire(blocking=False):
@@ -1824,8 +1899,11 @@ class Handler(BaseHTTPRequestHandler):
                                  ensemble=want_ens, ens=Handler.ensemble, typical=typical)
         finally:
             Handler.profiles_slots.release()
-        Handler.profiles_cache.put(key, body)
-        return body
+        only_clim = body["events"] and all(e["source"] != "forecast" for e in body["events"])
+        raw = json.dumps(body, separators=(",", ":")).encode()
+        answer = gzip.compress(raw, GZIP_LEVEL, mtime=0), etag_tag(raw), 86400 if only_clim else 1800
+        Handler.profiles_cache.put(key, answer)
+        return answer
 
 
 class APIServer(ThreadingHTTPServer):
@@ -1854,6 +1932,13 @@ class APIServer(ThreadingHTTPServer):
             self.free.release()
 
 
+def expire_profiles() -> None:
+    """Drops expired path profiles every minute, so that they go on a quiet server too."""
+    while True:
+        time.sleep(60)
+        Handler.profiles_cache.expire()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config")
@@ -1870,6 +1955,7 @@ def main(argv=None):
     Handler.areas = areas.AreaIndex(areas_path(cfg))
     api = cfg["api"]
     Handler.profiles_cache = TTLCache(api.get("profiles_cache_size", 256), api.get("profiles_cache_s", 600))
+    threading.Thread(target=expire_profiles, name="profiles-expire", daemon=True).start()
     Handler.profiles_slots = threading.BoundedSemaphore(max(1, int(api.get("max_profile_jobs", 8))))
     log.info("%d official areas from %s", len(Handler.areas), Handler.areas.path)
     srv = APIServer((cfg["api"]["host"], int(cfg["api"]["port"])), Handler, cfg["api"].get("max_threads", 64))

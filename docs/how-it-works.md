@@ -260,6 +260,11 @@ reply, cached ones too. The API's thread for a computation only waits for a work
 * The pool starts with the first computation, with the `forkserver` start method (fresh processes, not forks
   of the threaded server). Each worker keeps its own tiles in memory (up to ~12 × 26 MB) and shares the files
   on disk.
+* After `terrain.worker_idle_s` (600 s; 0: never) with no computation or fine-chunk build under way, the workers
+  are shut down, since they keep the memory a computation gathered (1.4-1.8 GB each on the live server after
+  three days), and the API process hands its own freed memory back to the system (glibc's `malloc_trim`;
+  nothing cached is dropped). Stored answers need no worker; the next place that is new starts them again, which
+  costs it about half a second. A request that comes during the shutdown gets a new pool.
 * The workers report each download and build they time, and when the search proper starts, so `etaS` and
   `horizon-timing.json` (below) learn from them.
 * Two processes never download or build the same tile or fine chunk at once: an `flock` on a file in a
@@ -279,9 +284,11 @@ reply, cached ones too. The API's thread for a computation only waits for a work
   `terrain.min_free_gb` (2) of free disk, no terrain is fetched or built on request (503), while everything
   stored is still served. `deploy/nginx-location.conf` adds a per-address rate limit in front.
 * `/v1/path-profiles` is computed on the request's own thread, at most `api.max_profile_jobs` (8) at once; more
-  are answered 503 "computing" with `retryAfterS` 5. Answers are kept in memory (`api.profiles_cache_size`, 256,
-  for `api.profiles_cache_s`, 600 s, and only until a new forecast cycle), so the same place asked again is
-  answered at once.
+  are answered 503 "computing" with `retryAfterS` 5. Answers are kept in memory, gzip-compressed as they are sent
+  (`api.profiles_cache_size`, 256, for `api.profiles_cache_s`, 600 s, and only until a new forecast cycle), so the
+  same place asked again is answered at once. Expired ones are dropped within a minute.
+* Areas' answers (the stored horizon with the area's fields added) are kept in memory too, the most recently used
+  ones, up to 64 MB.
 * A downloaded 1″ tile (`.hgt.gz`) is unpacked once into a `.npy` beside it, which later loads map instead of
   gunzipping (not while the disk is under `terrain.min_free_gb`). A tile being downloaded or built no longer
   holds up requests for tiles already in memory.
