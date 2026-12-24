@@ -266,8 +266,9 @@ def usable_cores() -> int:
 
 
 # For the default terrain.max_parallel, MB: the largest resident sizes seen on the live server (2026-12, a
-# 6-core, 18 GB machine building first horizons) of the API process and of one worker process.
-API_MB, WORKER_MB = 3800, 2400
+# 6-core, 18 GB machine building first horizons) of the API process and of one worker process. (The API process
+# reached 5.8 GB later, before its answers were kept compressed; not measured there since.)
+API_MB, WORKER_MB = 3800, 3850
 MEMORY_SHARE = 0.75          # of the machine's memory, as the API's unit allows it (deploy/zmanim-sky-api.service)
 
 

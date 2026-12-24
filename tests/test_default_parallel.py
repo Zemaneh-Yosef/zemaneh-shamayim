@@ -41,13 +41,13 @@ with tempfile.TemporaryDirectory() as d:
     real_cores, real_budget = common.usable_cores, common.memory_budget_mb
     try:
         common.usable_cores = lambda: 6
-        for budget, want, what in ((13484, 4, "an 18 GB, 6-core server"), (64000, 6, "plenty of memory: the cores"),
+        for budget, want, what in ((13484, 2, "an 18 GB, 6-core server"), (64000, 6, "plenty of memory: the cores"),
                                    (3000, 1, "too little for the API: still 1"), (None, 6, "unknown: the cores")):
             common.memory_budget_mb = lambda b=budget: b
             check(common.default_parallel() == want, f"{what}: {want}")
         common.memory_budget_mb = lambda: 13484
-        (d / "config.json").write_text(json.dumps({"terrain": {"max_parallel": 2}}))
-        check(common.load_config(str(d / "config.json"))["terrain"]["max_parallel"] == 2, "a set value is kept")
-        check(common.load_config(str(d / "absent.json"))["terrain"]["max_parallel"] == 4, "unset: the default")
+        (d / "config.json").write_text(json.dumps({"terrain": {"max_parallel": 3}}))
+        check(common.load_config(str(d / "config.json"))["terrain"]["max_parallel"] == 3, "a set value is kept")
+        check(common.load_config(str(d / "absent.json"))["terrain"]["max_parallel"] == 2, "unset: the default")
     finally:
         common.usable_cores, common.memory_budget_mb = real_cores, real_budget
