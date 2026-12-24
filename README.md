@@ -168,7 +168,7 @@ The code is the `zemaneh_shamayim` package, one folder per domain. Every module 
 
 | folder | |
 |---|---|
-| `deploy/` | systemd units and timers, the nginx location, `prebuild.sh` and its lists of places and regions |
+| `deploy/` | systemd units and timers, the nginx location, `upgrade.sh`, `prebuild.sh` and its lists of places and regions |
 | `sources/` | GDAL descriptions of remote elevation sources (IGN's WMS), DeltaDTM's skip list |
 | `tests/` | the test suite ([Tests](#tests)) |
 | `docs/` | [How it works](docs/how-it-works.md) and [Validation](docs/validation.md) |
@@ -603,9 +603,26 @@ first (the service user needs to read the logs: with `systemd-run`, add `-p Supp
 
 ### Upgrading
 
-Run these from your clone of this repository (not from your home directory: the copy line copies the
-folder you are in). `config.json`, `venv` and the data in `/var/lib/zmanim-sky` are kept, and new config
-keys fall back to their defaults.
+From your clone of this repository, as yourself (the script calls `sudo` where it needs it):
+
+```sh
+cd ~/zemaneh-shamayim                  # your clone of this repository
+git pull                               # only the first time, to get the script; later it pulls by itself
+deploy/upgrade.sh --dry-run            # the new commits and the files that differ; changes nothing on the server
+deploy/upgrade.sh                      # shows them, asks, then upgrades
+```
+
+It does the steps below in order and stops at the first error, saying what state the services are in, then waits for
+`/v1/status`. The API is down from just before the copy until it has started again. `config.json`, `venv` and the data in
+`/var/lib/zmanim-sky` are kept, and new config keys fall back to their defaults; sections new in the example are
+named. Unlike the steps by hand, it copies only files git tracks, starts only the units that are enabled, and keeps
+a systemd unit you edited in `/etc/systemd/system` (changes made with `systemctl edit` are never touched). It
+doesn't undo an upgrade, and doesn't rebuild or delete terrain: those are the commands after it.
+
+<details>
+<summary>The same by hand</summary>
+
+Run these from the clone, not from your home directory: the copy line copies the folder you are in.
 
 ```sh
 cd ~/zemaneh-shamayim                  # your clone of this repository
@@ -624,6 +641,8 @@ sudo systemctl daemon-reload
 sudo systemctl start zmanim-sky-fetch.timer zmanim-sky-api.service
 curl http://127.0.0.1:8787/v1/status
 ```
+
+</details>
 
 **Rebuilding the terrain ahead.** The same change leaves every tile, fine chunk and base surface to be built
 again, one place's horizon at a time as visitors come. `terrain.migrate` builds them all up front from the names in the
@@ -824,6 +843,7 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_observations.py` | each of Keller's observation formats (`.DAT`, `.001`, the spreadsheet through a stand-in for xlrd, Golan's and Zuriel's CSVs), leap days, and the CSV written from several files |
 | `test_ims_dawn.py` | dawn temperatures against a local stand-in for IMS's API: the nearest record and the coldest in the two hours before, a day without data, the cache, a refused token, `--list` |
 | `test_fetch_deltadtm.py` | DeltaDTM tiles read out of a zip served by byte ranges: the skip and only lists, a rerun fetching nothing again |
+| `test_upgrade.py` (Linux, git, rsync) | `deploy/upgrade.sh` on a made-up clone and installation with stand-ins for sudo and systemctl: the order of the steps, only tracked files copied, `config.json` and edited units kept, a dry run changing nothing, and the services' state after each step that can fail |
 | `test_server_terrain.py` | the terrain built from the config: plain SRTM, a merged-tiles folder (sea markers, the share that isn't bare earth, tile revisions), and nothing built with builds=False |
 
 `tests/make_synthetic.py` and `tests/make_synthetic_ncep.py` write the fake GRIB and NetCDF files the weather
