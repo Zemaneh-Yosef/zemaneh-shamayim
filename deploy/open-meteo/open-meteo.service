@@ -7,11 +7,8 @@ Wants=network-online.target
 User=open-meteo
 WorkingDirectory=/var/lib/open-meteo/rootfs/app
 Environment=DATA_DIRECTORY=/var/lib/open-meteo/local/
-# what isn't in the copy (past years, haze's details) is read from Open-Meteo's public storage and cached
-Environment=REMOTE_DATA_DIRECTORY=https://openmeteo.s3.amazonaws.com/data/
-Environment=CACHE_SIZE=2GB
-Environment=REMOTE_DATA_MAX_CONCURRENT_FETCHES=96
-Environment=REMOTE_DATA_HTTP_CONNECTIONS=128
+# No REMOTE_DATA_DIRECTORY: with it, the first visitors after a start waited 13-30 s for it to look on Open-Meteo's
+# storage for what a model doesn't have. The answers are the same (December 2026).
 Environment=ICU_TIMEZONE_FILES_DIR=/var/lib/open-meteo/rootfs/usr/share/zoneinfo-icu/44/le
 ExecStart=/var/lib/open-meteo/rootfs/lib64/ld-linux-x86-64.so.2 --library-path /var/lib/open-meteo/rootfs/lib/x86_64-linux-gnu:/var/lib/open-meteo/rootfs/usr/lib/x86_64-linux-gnu:/var/lib/open-meteo/rootfs/usr/lib/swift/linux /var/lib/open-meteo/rootfs/app/openmeteo-api serve --env production --hostname 127.0.0.1 --port 8792
 Restart=on-failure

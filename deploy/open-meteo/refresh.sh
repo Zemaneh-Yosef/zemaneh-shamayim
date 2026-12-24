@@ -25,19 +25,23 @@ box(){ echo "[[$1,$2],[$3,$2],[$3,$4],[$1,$4],[$1,$2]]"; }        # west south e
 # each region with the 400 km the light's paths reach beyond it
 EUROPE=$(box -31 25 68 75); NAMERICA=$(box -150 20 -45 75); CANADA=$(box -148 37 -44 75)
 what(){ case $1 in                                                # variables and area of a model
-  ncep_hrrr_conus|dwd_icon_eu_native|dwd_icon_d2_native) echo "$STD";;
+  ncep_hrrr_conus|dwd_icon_eu_native|dwd_icon_d2_native|dwd_icon_d2_ruc_native) echo "$STD";;
   dwd_icon_global_native) echo "$STD --polygon [[$EUROPE]]";;
   ncep_gfs025|ncep_gfs013) echo "$STD --polygon [[$EUROPE],[$NAMERICA]]";;
   cmc_gem_hrdps|cmc_gem_rdps_10km) echo "$GEM";;
   cmc_gem_gdps_15km|cmc_gem_gdps_15km_upper_level) echo "$GEM --polygon [[$CANADA]]";;
   cams_global) echo aerosol_optical_depth;;
   copernicus_dem90) echo static;; esac; }
-MODELS="ncep_hrrr_conus dwd_icon_eu_native dwd_icon_d2_native dwd_icon_global_native ncep_gfs025 ncep_gfs013
+# icon_seamless in central Europe is also made of ICON-D2-RUC, hourly
+MODELS="ncep_hrrr_conus dwd_icon_eu_native dwd_icon_d2_native dwd_icon_d2_ruc_native dwd_icon_global_native ncep_gfs025 ncep_gfs013
  cmc_gem_hrdps cmc_gem_rdps_10km cmc_gem_gdps_15km cmc_gem_gdps_15km_upper_level cams_global"
 
 # when the newest run was finished: the same in the official record and in a copy of it (a copy's "availability" is when
 # it arrived here)
 finished(){ grep -oE '"last_run_modification_time": ?[0-9]+' | grep -oE '[0-9]+$'; }
+# without it, places just outside ICON-D2's area come back without their height
+D2=dwd_icon_d2/static/HSURF.om
+[ -s "$T/local/$D2" ] || { mkdir -p "$T/local/${D2%/*}"; curl -sf -m 60 "$STORAGE/$D2" -o "$T/local/$D2.part" && mv "$T/local/$D2.part" "$T/local/$D2"; }
 failed=0
 for m in ${*:-$MODELS}; do
   if [ $m != copernicus_dem90 ]; then
