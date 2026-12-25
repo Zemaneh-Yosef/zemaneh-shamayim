@@ -140,7 +140,8 @@ def main():
         tiles_dir = write_sources(tmp)
         layers = {"dir": str(tmp / "layers"), "auto_build": True, "sources": [
             {"name": "israel-dtm", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "israel_dtm.tif")]},
-            {"name": "fabdem", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "fabdem" / "{name}_FABDEM_V1-2.tif")]},   # per-tile template
+            {"name": "fabdem", "vertical_crs": "EPSG:3855", "if_unavailable": "fail",
+             "paths": [str(tmp / "fabdem" / "{name}_FABDEM_V1-2.tif")]},   # per-tile template
         ]}
         cfg = {"data_dir": str(tmp), "terrain": {"tiles_dir": str(tiles_dir), "tiles_url": "", "layers": layers,
                                                   "max_km": 150.0}}
@@ -192,7 +193,12 @@ def main():
             aborted = True
         check(aborted and not builder.path(31, 34).exists(), "unreadable source file -> build aborted, no tile saved")
         t2 = terrain.Tiles(tiles_dir, None, layered_dir=dem_layers.layers_dir(cfg), builder=builder)
-        check(t2.tile(31, 34) is None and t2.layered_used == 0, "Tiles then falls back to the plain tiles")
+        try:
+            t2.tile(31, 34)
+            aborted = False
+        except dem_layers.SourceError:
+            aborted = True
+        check(aborted, "a required source failure cannot silently fall through to plain terrain")
 
         # revisions: a forced rebuild with the same heights keeps the tile's revision, one with different
         # heights (a source's file added or removed) raises it, and with it the version of horizons reaching it
@@ -214,8 +220,9 @@ def main():
         near = {"lat": 31.5, "lon": 36.5, "bbox": None, "radius_km": 0.0, "max_km": 150.0}
         far = {**near, "lat": 25.0}
         v_near = serve.Horizons.layers_version(hz, near)
-        check(v_near.startswith(sig_now + ".") and serve.Horizons.layers_version(hz, far) == sig_now,
-              f"horizon reaching the rebuilt tile: version {v_near}; one 650 km away: the plain signature")
+        normal = f"{sig_now}.{serve.LAYER_POLICY_VERSION}"
+        check(v_near.startswith(normal + ".") and serve.Horizons.layers_version(hz, far) == normal,
+              f"horizon reaching the rebuilt tile: version {v_near}; one 650 km away: no local revisions")
         builder.build(33, 30, force=True)
         check(dem_layers.tile_rev(out, 33, 30) == 0, "sea tile rebuilt as sea: unchanged")
 

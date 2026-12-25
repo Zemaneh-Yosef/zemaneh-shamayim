@@ -364,7 +364,16 @@ no tile at all, the area is open sea. To work offline, put the tiles in `tiles_d
 The default tiles are bare earth only in the US (3DEP). Elsewhere they are SRTM, a surface model:
 buildings and forest count as terrain and raise the horizon (later sunrise, earlier sunset). With
 `terrain.layers.sources` set, every point of every line of sight takes its height from the first source
-in this list that has data there:
+in its priority tier that has data there. The configured order is preserved within each tier.
+Ground models are always tried before sources marked `"bare_earth": false`. Mark every surface
+model explicitly, including ALOS. The plain Skadi tile is last. Only ground models may supply
+fine chunks because a fine value overrides even a valid coarse ground measurement.
+
+The table shows the example configuration. If FathomDEM is available locally, keep its configured
+position among ground models. It requires separately supplied data. An installed source can have
+gaps, and DeltaDTM here only supplies low coastal ground. The API's `terrain.sources` lists eligible
+sources. Check `dem_layers info` for actual tile shares. Neither identifies the source of a
+particular ridge. Surface fallback can still include buildings or trees.
 
 | order | source | covers | notes |
 |---|---|---|---|
@@ -456,19 +465,22 @@ Changing it recomputes the stored horizons (`sea` in their key and in `/v1/terra
 
 The shift is computed every 0.0025° and interpolated (within 1 cm of computing each pixel: tests/test_datum.py).
 
-With `auto_build: true` (and rasterio installed) missing tiles are built during the first request that
-needs them. Without rasterio, only prebuilt tiles are used and everything else falls back to the default
-tiles. Safety: a source that doesn't cover a tile (no file there) is skipped quietly, but any other failure
-(network, corrupt file, a configured file missing) aborts that tile's build - nothing is saved, the
-default tiles are used, and it is retried next time. A remote file counts as missing only when its server
-says so (404, or S3's 403 `<Error>`; for a file inside a remote zip, when the zip's table of contents has no
-such file): no answer, a 5xx or a refusing proxy is a failure.
+With `auto_build: true` and rasterio installed, missing tiles are built during the first request
+that needs them. Prebuilt-only installations use plain tiles where merged files are missing. A source outside its
+coverage falls through normally. A read failure during a coarse merge falls through provisionally
+so the next available ground model can still supply each missing cell. The tile records skipped
+sources in `provisional_without`. This can cost another remote read during an outage.
+Use `"if_unavailable": "fail"` to require a source. Datum errors, required-source failures and
+unexpected build errors stop the request so they cannot silently bypass the other ground models.
+Fine chunk failures leave the merged coarse terrain in effect.
 
-A source with `"if_unavailable": "skip"` (FABDEM and ALOS in the example) is the exception: when it can't be
-read, the tile is built from the sources after it and kept, marked provisional (`<tile>.provisional`,
-`"provisional_without"` in `dem_layers.py info`), as that is still better than the default tiles alone. On its
-first use an hour later it is rebuilt; if the source answers, the provisional mark goes, and the tile's
-revision rises if its heights changed. A source's `"mask"` (`paths` to a land-cover raster, read by
+After the retry interval, a provisional tile can be retried even with a warm in-memory tile and
+a saved horizon. A successful repair that changes heights raises the tile revision. When upgrading,
+restart workers, purge cached terrain responses and prebuild high-traffic horizons. Verify the
+surface flags and source paths in the deployed configuration. Reordering sources across tiers
+changes the merged tile signature. Existing correctly ordered ground tiles can be reused.
+
+A source's `"mask"` (`paths` to a land-cover raster, read by
 majority onto the grid, and the classes to `exclude`) gives up those pixels to the next source; it is part
 of the signature. So is `"max_valid"` (DeltaDTM in the example): the source's values at or above it are read
 as nodata, before resampling, and fall through to the next source. `"min_valid"` does the same below a value

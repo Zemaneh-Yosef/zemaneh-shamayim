@@ -153,8 +153,8 @@ class Tiles:
     """Elevation tiles: local folder first, then download (if allowed); absent tile = open sea (0 m).
 
     With layered_dir, merged bare-earth tiles (dem_layers.py, float32 .npy on the same grid) are used
-    wherever they exist; `builder` (optional) is called to make a missing one. Without them, or if
-    building fails, the skadi tiles are used as before.
+    wherever they exist; `builder` (optional) is called to make a missing one. The builder controls
+    fallback. A failed merge must never bypass remaining ground sources.
     """
 
     fine = None                                            # dem_layers.FineTiles for the near range, if set
@@ -175,6 +175,7 @@ class Tiles:
         self.sea_tiles: set[str] = set()
         self.layered_dir = Path(layered_dir) if layered_dir else None
         self.builder = builder
+        self.retry_deadlines: dict[str, float] = {}
         self.layered_used = 0                              # tiles served from merged data (for logs / tests)
 
     def _load_layered(self, lat_i: int, lon_i: int):
@@ -183,21 +184,16 @@ class Tiles:
             return None
         f = self.layered_dir / f"{tile_name(lat_i, lon_i)}.npy"
         built = f.exists() or f.with_suffix(".sea").exists() or f.with_suffix(".plain").exists()
-        if built and self.builder is not None and f.with_suffix(".provisional").exists():
-            try:                                           # built without an unreachable source: the builder
-                return self.builder.build(lat_i, lon_i)    # retries it once its hour is up
-            except Exception as e:
-                log.warning("could not rebuild provisional tile %s (%s)", tile_name(lat_i, lon_i), e)
-        if f.exists():
-            return load_npy(f)
-        if built:                                          # all sea, or no source has data: the skadi tile
-            return None
-        if self.builder is not None:
-            try:
-                return self.builder.build(lat_i, lon_i)
-            except Exception as e:                         # never fail a request over the better data
-                log.warning("could not build merged tile %s (%s); using skadi", tile_name(lat_i, lon_i), e)
-        return None
+        if self.builder is not None and (not built or f.with_suffix(".provisional").exists()):
+            return self.builder.build(lat_i, lon_i)
+        return load_npy(f) if f.exists() else None
+
+    def _expire_provisional(self, name: str) -> None:
+        """Under self.lock. Avoid checking the filesystem for each ray sample."""
+        if name in self.retry_deadlines and time.time() >= self.retry_deadlines[name]:
+            del self.retry_deadlines[name]
+            self.cache.pop(name, None)
+            self.sea_tiles.discard(name)
 
     def _load(self, name: str):
         unpacked = self.folder / f"{name}.npy"
@@ -258,6 +254,7 @@ class Tiles:
         downloaded (up to minutes) holds a lock of its own, so readers of tiles already in memory never wait."""
         name = tile_name(lat_i, lon_i)
         with self.lock:
+            self._expire_provisional(name)
             if name in self.cache:
                 self.cache.move_to_end(name)
                 return self.cache[name]
@@ -272,6 +269,10 @@ class Tiles:
                 layered = a is not None
                 if not layered:
                     a = self._load(name)
+                deadline = None
+                if self.builder is not None and self.layered_dir is not None:
+                    from zemaneh_shamayim.terrain.dem_layers import retry_at
+                    deadline = retry_at(self.layered_dir / f"{name}.provisional")
             except BaseException:
                 with self.lock:
                     self.loading.pop(name, None)
@@ -282,8 +283,11 @@ class Tiles:
                 if a is None:
                     self.sea_tiles.add(name)
                 self.cache[name] = a
+                if deadline is not None:
+                    self.retry_deadlines[name] = deadline
                 if len(self.cache) > self.max:
-                    self.cache.popitem(last=False)
+                    evicted, _ = self.cache.popitem(last=False)
+                    self.retry_deadlines.pop(evicted, None)
                 self.loading.pop(name, None)
             return a
 

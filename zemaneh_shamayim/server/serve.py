@@ -594,6 +594,9 @@ def horizon_key_params(params: dict) -> dict:
     return {k: v for k, v in params.items() if k != "polygons"}
 
 
+LAYER_POLICY_VERSION = "ground-first-1"  # invalidate horizons built via direct Skadi fallback
+
+
 class Horizons:
     """Terrain horizons, computed on demand and cached as gzip JSON files.
 
@@ -828,10 +831,11 @@ class Horizons:
         dlat = km / 111.19
         dlon = km / (111.19 * max(0.05, math.cos(math.radians((s + n) / 2))))
         revs = {f"{i},{j}": r for i, j in dem_layers.tiles_in(s - dlat, w - dlon, n + dlat, e + dlon)
-                if (r := dem_layers.tile_rev(self.layers_out, i, j))}
+                if (r := dem_layers.horizon_revision(self.layers_out, i, j))}
+        version = f"{self.dem}.{LAYER_POLICY_VERSION}"
         if not revs:
-            return self.dem
-        return f"{self.dem}.{hashlib.sha1(json.dumps(revs, sort_keys=True).encode()).hexdigest()[:8]}"
+            return version
+        return f"{version}.{hashlib.sha1(json.dumps(revs, sort_keys=True).encode()).hexdigest()[:8]}"
 
     def terrain_version(self, q: dict, max_bbox_km: float | None = None) -> dict:
         """/v1/terrain-version: what a horizon with this query would be made from, without computing it.
