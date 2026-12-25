@@ -10,6 +10,8 @@ answer (its `assets/js/astro/open-meteo-server.js`).
 - `runs.py`: writes `runs.json`, by which the website knows the copy is up to date.
 - `open-meteo.service`: the API on that copy, on 127.0.0.1:8792. `open-meteo-archive.service`: past weather and haze,
   read from Open-Meteo's storage, on 8791.
+- `open-meteo-air.service`: a place's finished air in one answer, on 127.0.0.1:8793. Its code is the website's
+  (`tools/air-server`, with `assets/`), in /var/lib/open-meteo/air.
 - `nginx-*.conf`: their public address. Only our site and apps are answered, only what they ask for, with a limit an
   institution's shared address shouldn't reach (the numbers are in `nginx-limits.conf`). A new variable, model, app
   or site address has to be added there first.

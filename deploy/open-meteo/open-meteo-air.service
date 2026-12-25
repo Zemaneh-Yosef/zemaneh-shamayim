@@ -1,0 +1,30 @@
+[Unit]
+Description=A place's finished air for the website, from our copy of the forecasts (127.0.0.1:8793, behind nginx)
+After=open-meteo.service
+Wants=open-meteo.service
+
+[Service]
+User=open-meteo
+WorkingDirectory=/var/lib/open-meteo/air
+Environment=DENO_NO_UPDATE_CHECK=1
+Environment=DENO_DIR=/tmp/deno
+ExecStart=/usr/local/bin/deno run --v8-flags=--max-old-space-size=500 --no-prompt --allow-net=127.0.0.1 --allow-read=/var/lib/open-meteo/air,/var/lib/open-meteo/public --allow-env tools/air-server/main.js
+Restart=always
+RestartSec=5
+# the ground heights it has looked up are kept for as long as it runs
+RuntimeMaxSec=1d
+# the terrain server comes first on this machine
+MemoryMax=1G
+MemorySwapMax=0
+OOMScoreAdjust=500
+CPUWeight=50
+TasksMax=200
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

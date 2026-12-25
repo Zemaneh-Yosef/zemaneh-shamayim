@@ -31,10 +31,12 @@ what(){ case $1 in                                                # variables an
   cmc_gem_hrdps|cmc_gem_rdps_10km) echo "$GEM";;
   cmc_gem_gdps_15km|cmc_gem_gdps_15km_upper_level) echo "$GEM --polygon [[$CANADA]]";;
   cams_global) echo aerosol_optical_depth;;
+  meteofrance_sea_surface_temperature) echo sea_surface_temperature;;    # what Open-Meteo answers with; once a day
   copernicus_dem90) echo static;; esac; }
 # icon_seamless in central Europe is also made of ICON-D2-RUC, hourly
 MODELS="ncep_hrrr_conus dwd_icon_eu_native dwd_icon_d2_native dwd_icon_d2_ruc_native dwd_icon_global_native ncep_gfs025 ncep_gfs013
- cmc_gem_hrdps cmc_gem_rdps_10km cmc_gem_gdps_15km cmc_gem_gdps_15km_upper_level cams_global"
+ cmc_gem_hrdps cmc_gem_rdps_10km cmc_gem_gdps_15km cmc_gem_gdps_15km_upper_level cams_global
+ meteofrance_sea_surface_temperature"
 
 # when the newest run was finished: the same in the official record and in a copy of it (a copy's "availability" is when
 # it arrived here)
