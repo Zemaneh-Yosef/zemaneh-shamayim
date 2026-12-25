@@ -60,7 +60,7 @@ log = logging.getLogger("build_areas")
 GB_META_URL = "https://www.geoboundaries.org/api/current/gbOpen/ALL/ALL/"   # every boundary file's metadata
 
 GB_URL = ("https://media.githubusercontent.com/media/wmgeolab/geoBoundaries/main/releaseData/gbOpen/"
-          "{iso}/ADM{adm}/geoBoundaries-{iso}-ADM{adm}_simplified.geojson")
+          "{iso}/ADM{adm}/geoBoundaries-{iso}-ADM{adm}.geojson")
 TIGER_URL = "https://www2.census.gov/geo/tiger/TIGER{year}/{layer_uc}/tl_{year}_{fips}_{layer}.zip"
 NYC_NTA_URL = "https://data.cityofnewyork.us/resource/9nt8-h7nd.geojson?$limit=5000"
 LA_TIMES_URL = ("https://raw.githubusercontent.com/codeforgermany/click_that_hood/main/"
@@ -259,7 +259,7 @@ def gb_plan(iso: str, levels: dict[int, dict]) -> list[dict]:
         rec = levels.get(adm) or {}
         src = rec.get("boundarySource")
         src = f"{src} (via geoBoundaries; {rec.get('boundaryLicense') or 'see geoBoundaries'})" if src else None
-        return gb(iso, adm, kind or gb_name(rec, adm), level, src, rec.get("simplifiedGeometryGeoJSON"))
+        return gb(iso, adm, kind or gb_name(rec, adm), level, src, rec.get("gjDownloadURL"))
 
     out = [spec(muni, kind, LEVEL_LOCALITY)]
     if hood is not None:
@@ -402,7 +402,7 @@ def simplify_ring(r, tol_m: float):
 
 
 def flat(r):
-    return [round(v, 5) for x, y in r for v in (x, y)]
+    return [v for x, y in r for v in (x, y)]
 
 
 # ---------------------------------------------------------------- downloads
@@ -648,7 +648,7 @@ class Sources:
         """A geoBoundaries level's units, read and made one feature at a time (a generator)."""
         iso, adm = spec["iso"], spec["adm"]
         path = self.fetch.path(spec.get("path") or spec.get("url") or GB_URL.format(iso=iso, adm=adm),
-                               name=f"gb-{iso}-ADM{adm}.geojson", check=looks_whole_json)
+                               name=f"gb-{iso}-ADM{adm}-full.geojson", check=looks_whole_json)
         meta_src = spec.get("source") or f"geoBoundaries {iso} ADM{adm}"
         for i, f in enumerate(iter_geojson_features(path)):
             yield from units_from_features([f], key=f"gb-{iso}{adm}", id_keys=("shapeID",), name_keys=("shapeName",),
@@ -690,17 +690,17 @@ class Sources:
                                    alt_keys=tuple(spec.get("alt_fields", ())), kind=spec.get("kind", "area"),
                                    level=spec.get("level", LEVEL_LOCALITY), source=spec.get("source", str(path.name)))
 
-    def arcgis(self, url: str, name: str, page: int, extra: dict | None = None, offset_deg: float = 0.00002,
+    def arcgis(self, url: str, name: str, page: int, extra: dict | None = None,
                label: str = "") -> list[dict]:
         """Every feature of an ArcGIS feature / map layer query endpoint, as lon/lat GeoJSON, a page at a time
-        (each page cached as <name>-<offset>.geojson)."""
+        (each page cached as <name>-full-<offset>.geojson)."""
         feats, offset = [], 0
         while True:
-            q = {"where": "1=1", "outFields": "*", "outSR": 4326, "f": "geojson", "geometryPrecision": 6,
-                 "maxAllowableOffset": offset_deg, "orderByFields": "OBJECTID", "resultOffset": offset,
+            q = {"where": "1=1", "outFields": "*", "outSR": 4326, "f": "geojson",
+                 "orderByFields": "OBJECTID", "resultOffset": offset,
                  "resultRecordCount": page}
             q.update(extra or {})
-            path = self.fetch.path(f"{url}?{urllib.parse.urlencode(q)}", name=f"{name}-{offset}.geojson",
+            path = self.fetch.path(f"{url}?{urllib.parse.urlencode(q)}", name=f"{name}-full-{offset}.geojson",
                                    check=arcgis_check)
             got = read_geojson(path)
             feats += got
@@ -796,10 +796,9 @@ class Sources:
                 while True:
                     q = urllib.parse.urlencode({
                         "where": "1=1", "outFields": "*", "outSR": 4326, "f": "geojson",
-                        "geometryPrecision": 6, "maxAllowableOffset": 0.00002,      # ~2 m
                         "orderByFields": "OBJECTID", "resultOffset": offset, "resultRecordCount": CBS_PAGE})
                     path = self.fetch.path(f"{spec.get('url', CBS_STAT_URL)}?{q}",
-                                           name=f"cbs-statistical-areas-2022-all-{offset}.geojson",
+                                           name=f"cbs-statistical-areas-2022-all-full-{offset}.geojson",
                                            check=lambda p: json.loads(p.read_bytes())["features"])
                     page = read_geojson(path)
                     feats += page
@@ -1136,7 +1135,7 @@ def to_area(u: Unit, tol_m: float) -> dict | None:
     if not polys:
         return None
     s, w, n, e = u.bbox
-    bbox = [round(s, 5), round(w, 5), round(n, 5), round(e, 5)]
+    bbox = [s, w, n, e]
     return {"id": u.id, "name": u.name, "kind": u.kind, "level": u.level, "source": u.source,
             "bbox": bbox, "radiusKm": round(half_diagonal_km(bbox), 2), "polygons": polys}
 
@@ -1316,7 +1315,7 @@ def main(argv=None) -> int:
     ap.add_argument("--replace", action="store_true", help="start a new file, dropping every area in the old one")
     ap.add_argument("--restart", action="store_true", help="start over even if an interrupted build of the same "
                     "countries left <out>.tmp to go on from")
-    ap.add_argument("--simplify-m", type=float, default=25.0)
+    ap.add_argument("--simplify-m", type=float, default=0.0, help="boundary simplification in metres (default: retain source vertices)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = load_config(args.config)

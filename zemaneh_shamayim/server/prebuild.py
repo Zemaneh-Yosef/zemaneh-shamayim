@@ -113,6 +113,8 @@ def stored_params(stored: dict) -> dict:
     p = {"lat": stored["lat"], "lon": stored["lon"], "bbox": stored.get("bbox"),
          "radius_km": stored.get("radiusKm") or 0.0, "grid_m": stored.get("gridM"), "eye": stored["eyeM"],
          "height": stored.get("heightM"), "min_km": stored["minKm"]}
+    if "areaId" in stored:
+        p["area_id"] = stored["areaId"]
     if stored.get("moon"):
         p["moon"] = True
     return p
@@ -120,8 +122,7 @@ def stored_params(stored: dict) -> dict:
 
 def query_from_params(p: dict) -> dict[str, str]:
     """The /v1/horizon query that gives a cached horizon's params again (Horizons.params, from stored_params), so
-    the same cache key. An area's horizon is stored under its box (serve.resolve_area runs it as bbox=...);
-    requery asks for a box too large to be asked for directly as its area."""
+    the same cache key. requery restores official searches using their area ID or a legacy oversized box."""
     q: dict[str, str] = {}
     if p.get("bbox"):
         q["bbox"] = ",".join(f"{v:.5f}" for v in p["bbox"])
@@ -140,10 +141,8 @@ def query_from_params(p: dict) -> dict[str, str]:
     return q
 
 
-def area_query_for_box(index, cfg: dict, bbox: list[float]) -> dict[str, str] | None:
-    """An official area's horizon is stored under the area's box, but a box that large can only be asked for as
-    the area (area=auto or finest at a point inside it): the area with that box in areas.sqlite, and the rule that
-    picks it there. None when no area has that box any more (areas.sqlite rebuilt since)."""
+def area_query_for_box(index, cfg: dict, bbox: list[float], area_id: str | None = None) -> dict[str, str] | None:
+    """Find a point and lookup rule selecting the cached area. Older entries only carry a box."""
     from zemaneh_shamayim.server import serve  # noqa: PLC0415
     s, w, n, e = bbox
     tol = 1e-3                                            # the R-tree keeps 32-bit floats
@@ -156,7 +155,9 @@ def area_query_for_box(index, cfg: dict, bbox: list[float]) -> dict[str, str] | 
     finally:
         con.close()
     for a in found:
-        if a is None or [round(v, 5) for v in a["bbox"]] != [round(v, 5) for v in bbox]:
+        if a is None or (area_id is not None and a["id"] != area_id):
+            continue
+        if [round(v, 5) for v in a["bbox"]] != [round(v, 5) for v in bbox]:
             continue
         pt = inside_point(a)
         if not pt:
@@ -164,17 +165,17 @@ def area_query_for_box(index, cfg: dict, bbox: list[float]) -> dict[str, str] | 
         for rule, name in (("city", "auto"), ("finest", "finest")):
             chosen = serve.find_area(index, cfg, pt[0], pt[1], rule)
             if chosen is not None and chosen["id"] == a["id"]:
-                return {"lat": f"{pt[0]:.5f}", "lon": f"{pt[1]:.5f}", "area": name}
+                return {"lat": str(pt[0]), "lon": str(pt[1]), "area": name}
     return None
 
 
 def requery(p: dict, cfg: dict, index) -> dict[str, str] | None:
-    """The query that asks for a cached horizon again: its params as given, or, for an official area's (a box
-    larger than terrain.max_radius_km), the area at a point inside it with the same options."""
+    """Replay the original search options, resolving an official area by an interior point."""
     q = query_from_params(p)
-    if not p.get("bbox") or areas.half_diagonal_km(p["bbox"]) <= float(cfg["terrain"]["max_radius_km"]):
+    if not p.get("bbox") or ("area_id" not in p and
+                             areas.half_diagonal_km(p["bbox"]) <= float(cfg["terrain"]["max_radius_km"])):
         return q
-    aq = index is not None and area_query_for_box(index, cfg, p["bbox"])
+    aq = index is not None and area_query_for_box(index, cfg, p["bbox"], p.get("area_id"))
     if not aq:
         return None
     return {**aq, **{k: q[k] for k in ("grid_m", "eye", "min_km", "moon") if k in q}}

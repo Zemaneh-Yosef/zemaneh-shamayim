@@ -575,12 +575,31 @@ send), gets the request as given (here the 0.8 km radius) with `"area": null` an
 Most of a country whose municipalities are bigger than that (Russia's districts, Saudi Arabia's
 governorates) falls back this way.
 
+For a resolved area the box lays out the search grid. Only observers inside the stored polygons
+qualify, including separate islands and excluding holes. Membership follows the same even-odd
+rule as area lookup. Apply it before choosing each mosaic maximum and checking nearby peaks.
+The grid also supplies the Moon composite, falling back to the sampled peaks if the grid is empty. Outside terrain remains visible along every
+ray. If no dry sample qualifies, report a failed search instead of inventing a central observer.
+Explicit box and radius searches keep their existing semantics. Sampling and azimuth pruning
+still approximate the earliest visible time.
+
+The horizon and terrain-version responses identify the selected geometry with `terrain.boundary`
+(or top-level `boundary` for terrain-version). Changing a ring invalidates the cached search
+even when the box stays fixed. Cached params include `areaId` so prebuilding a small
+village replays its area search even when a direct box request would fit the size limit. Full outlines increase database size and outline transfer costs.
+For rollout, rebuild areas in staging with `--replace --restart` and the default zero tolerance. Check
+source coverage and failed imports before replacing areas.sqlite, restart the service, invalidate
+cached area, horizon and terrain-version responses and prebuild popular areas. Check that both
+endpoints agree on the boundary and each returned observer passes area_contains before releasing
+the client. Keep the old database and service revision together for rollback. Rebuilding preserves
+the supplied geometry and cannot correct omissions or generalization in the original dataset.
+
 The `area` in an answer is `{"id", "name", "kind", "level", "source", "country", "bbox", "radiusKm"}` without
 the boundary, and neighbouring areas' boxes overlap. A client that stores the answer and wants to reuse it for
 later fixes adds `outline=1` (to `/v1/horizon`, `/v1/terrain-version` or `/v1/area`): `area` then also
 carries `polygons`, exactly as `areas.sqlite` stores them (a list of polygons, each a list of rings, outer
-ring first then holes, each ring a flat `[lon, lat, lon, lat, ...]` list; already simplified to ~25 m by
-`build_areas.py` and sent as is). A point shares the stored answer when an even-odd test over all the rings
+ring first then holes, each ring a flat `[lon, lat, lon, lat, ...]` list; source precision by default,
+with optional simplification via `--simplify-m`). A point shares the stored answer when an even-odd test over all the rings
 of any polygon (`areas.area_contains`) puts it inside. The horizon is computed and cached the same either
 way (and once for both rules when they pick the same area), and without `outline=1` an answer carries no
 polygons. `/v1/terrain-version` adds `area` (or `"area": null` and `areaNote`) only with `outline=1`.

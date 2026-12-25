@@ -62,6 +62,7 @@ from pathlib import Path
 import numpy as np
 
 from zemaneh_shamayim.common import load_npy
+from zemaneh_shamayim.areas.observers import ObserverMask
 from zemaneh_shamayim.terrain import kernel, sea
 
 log = logging.getLogger("terrain")
@@ -74,6 +75,8 @@ ALGO_VERSION = 7                    # 2: alternates; 3: floorM; 4: ranges past h
                                     # 6: eye 1.8 m; vantage spots: the grid and the peaks, each traced in
                                     # full, every spot lowest in some direction kept, horizons uncut
                                     # 7: alternates every 0.05 of k
+
+DRY_TOLERANCE_M = 3.0              # allow small elevation errors near the water surface
 
 # The observer's eye above the ground where no height is given: ChaiTables' "typical 1.8 m for observer
 # height" (chaimkeller/software: hgtobs = 1.8 in rdhalba4.c, netzski6.c and MapModule.bas; the question in
@@ -813,7 +816,8 @@ def dem_step_deg(tiles: Tiles, lat: float, lon: float) -> float:
 
 def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 0.0, bbox=None,
                     floor: float = 0.0, mosaic_km: float = MOSAIC_KM, reach: float = PEAK_REACH,
-                    max_peaks: int | None = None, step_deg: float | None = None):
+                    max_peaks: int | None = None, step_deg: float | None = None,
+                    observers: ObserverMask | None = None):
     """The area's vantage spots, found as ChaiTables' Mosaic Search finds them (see MOSAIC_KM): its heights
     sampled at the terrain's own spacing (dem_step_deg), squares mosaic_km on a side from its south-west
     corner, the highest dry point of each square, kept when it is a true peak and the higher of any two within
@@ -838,9 +842,12 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
             continue
         LA, LO = np.meshgrid(la, lons, indexing="ij")
         H = tiles.ground_heights(LA.ravel(), LO.ravel()).reshape(LA.shape)
-        ok = H >= floor - 3.0                     # not in the sea / a bay (as vantage_search's spots)
+        ok = H >= floor - DRY_TOLERANCE_M         # not in the sea / a bay (as vantage_search's spots)
         if bbox is None:
             ok &= np.hypot((LA - lat) * M_PER_DEG, (LO - lon) * kx) <= radius_km * 1000 + 1e-6
+        if observers is not None:
+            for row, y in zip(ok, la):
+                row &= observers.row(y, lons)
         H = np.where(ok, H, -np.inf)
         for ix in range(nx):
             cols = np.where(col_of == ix)[0]
@@ -861,6 +868,9 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
     for h, la, lo in tops:
         ys = np.concatenate([la + k * step, la - k * step, np.full(2 * len(kl), la)])
         xs = np.concatenate([np.full(2 * len(k), lo), lo + kl * step, lo - kl * step])
+        if observers is not None:
+            eligible = observers.points(ys, xs)
+            ys, xs = ys[eligible], xs[eligible]
         if not len(ys) or tiles.ground_heights(ys, xs).max() <= h:
             valid.append((h, la, lo))
     # the uniqueness check: of two peaks nearer than reach * mosaic_km, the higher (the earlier on a tie)
@@ -880,7 +890,7 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
     return [(la, lo) for _, la, lo in kept], np.array([h for h, _, _ in kept])
 
 
-def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None,
+def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None, polygons=None,
                    grid_m: float = 100.0, eye: float = EYE_M, min_km: float = 1.0, max_km: float = 150.0,
                    max_candidates: int | None = None, moon: bool = False, moon_percentile: float = 90.0,
                    all_spots: bool = False, progress=None, threads: int = 1) -> dict:
@@ -898,7 +908,8 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     drops it where, by its own height's refraction, it still sees the Sun first: both put the result seconds
     to tens of seconds from tracing every spot (docs/how-it-works.md, Areas).
     With moon, also the composite moon horizon at moon_percentile (see moon_horizon), over the grid alone: the
-    Moon is for everyone in the area, not its peaks.
+    Moon uses the area's grid. When no dry grid sample qualifies, use the eligible peaks.
+    polygons restricts observers only. Terrain outside the area can still block the view.
     all_spots: every candidate with its full horizon, kept or not (for checking the choice against them all:
     make_horizon.py --all-spots).
     progress: called as progress(done, total) after each candidate is traced (make_horizon.py shows it).
@@ -909,15 +920,22 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     while max_candidates and len(grid) > max_candidates:
         grid_m *= math.sqrt(len(grid) / max_candidates) * 1.02
         grid = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
+    observers = ObserverMask(polygons) if polygons is not None else None
+    if observers is not None and grid:
+        eligible = observers.points(*np.asarray(grid).T)
+        grid = [spot for spot, keep in zip(grid, eligible) if keep]
     graw = tiles.ground_heights(np.array([c[0] for c in grid]), np.array([c[1] for c in grid])) \
         if grid else np.array([])
     # spots in the sea / a bay (below sea level where the area isn't a depression) can't be stood on
-    dry = graw >= floor - 3.0
-    if dry.any():
+    dry = graw >= floor - DRY_TOLERANCE_M
+    if observers is not None or dry.any():
         grid, graw = [c for c, k in zip(grid, dry) if k], graw[dry]
-    peaks, praw = peak_candidates(tiles, lat, lon, radius_km=radius_km, bbox=bbox, floor=floor)
+    peaks, praw = peak_candidates(tiles, lat, lon, radius_km=radius_km, bbox=bbox, floor=floor,
+                                  observers=observers)
     cands, raw = list(grid) + list(peaks), np.concatenate([graw, praw]) if len(praw) else graw
     if not cands:
+        if observers is not None:
+            raise ValueError("no dry observer sampled inside the area")
         grid, graw = [(lat, lon)], np.array([tiles.ground(lat, lon)])
         cands, raw = grid, graw
     grounds = np.maximum(raw, floor)
@@ -953,12 +971,16 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     points = []
     for p in (range(len(full)) if all_spots else wins):
         hz = full[p]
+        if observers is not None:  # coordinate rounding can move a point across the boundary
+            hz["lat"], hz["lon"] = cands[p]
         hz["wins"] = wins.get(p, {})
         points.append(hz)
     points.sort(key=lambda q: -sum(((b - a) % 360) for r in q["wins"].values() for a, b in r))
     out = {"candidates": len(cands), "gridM": round(grid_m, 1), "peaks": len(peaks), "mosaicKm": MOSAIC_KM,
            "fullHorizons": True, "points": points}
     if moon:
+        if not grid:  # a narrow area may have only DEM samples
+            grid, graw = peaks, praw
         out["moon"] = moon_horizon(tiles, lat, lon, grid, np.maximum(graw, floor) + eye, floor=floor,
                                    min_km=min_km, max_km=max_km, percentile=moon_percentile)
     return out
@@ -1041,7 +1063,7 @@ def _ranges(azs: list[float], step: float):
 
 
 def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None, *, radius_km: float = 0.0,
-                bbox=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
+                bbox=None, polygons=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
                 min_km: float = 1.0, max_km: float = 150.0, max_candidates: int | None = None,
                 moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None,
                 all_spots: bool = False, progress=None, threads: int = 1) -> dict:
@@ -1075,7 +1097,8 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
             res["moon"] = moon_horizon(tiles, lat, lon, [(lat, lon)], [hz["height"]], floor=fl,
                                        min_km=min_km, max_km=max_km, percentile=moon_percentile)
     else:
-        res = {"mode": "vantage", **vantage_search(tiles, lat, lon, radius_km, bbox=bbox, grid_m=grid_m, eye=eye,
+        res = {"mode": "vantage", **vantage_search(tiles, lat, lon, radius_km, bbox=bbox, polygons=polygons,
+                                                   grid_m=grid_m, eye=eye,
                                                    min_km=min_km, max_km=max_km, max_candidates=max_candidates,
                                                    moon=moon, moon_percentile=moon_percentile,
                                                    all_spots=all_spots, progress=progress, threads=threads)}

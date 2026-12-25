@@ -56,6 +56,8 @@ def api_part(tmp: Path):
     cfg = load_config(str(cfgp))
     city = {"id": "city", "name": "city", "kind": "x", "level": 2, "source": "test", "country": "ISR",
             "bbox": [31.60, 35.40, 31.66, 35.46], "radiusKm": 4.4, "polygons": square(31.60, 35.40, 31.66, 35.46)}
+    # The excluded corner is on the high side of the slope.
+    city["polygons"][0].append(square(31.601, 35.441, 31.62, 35.459)[0][0])
     (tmp / "data").mkdir()
     areas.write_areas(tmp / "data" / "areas.sqlite", [city], {"built": "test"})
     serve.Handler.store = serve.Store(cfg)
@@ -75,7 +77,10 @@ def api_part(tmp: Path):
     try:
         for name, q in asked.items():
             with urllib.request.urlopen(f"{api}/v1/horizon?{q}", timeout=600) as r:
-                r.read()
+                body = json.load(r)
+                if "area=auto" in q:
+                    check(body["points"] and all(areas.area_contains(city, p["lat"], p["lon"])
+                                                 for p in body["points"]), "all observers inside the polygon")
         hdir = tmp / "data" / "horizons"
         before = {f.name: f.stat().st_mtime_ns for f in hdir.glob("*.json.gz")}
         check(len(before) == len(asked), f"{len(asked)} horizons in the cache")
@@ -154,6 +159,13 @@ def areas_part(cfg, tmp: Path):
         town("village", [32.00, 35.00, 32.02, 35.02], 2, 1.5),
         town("abroad", [40.00, -74.00, 40.10, -73.90], 2, 5.0),     # outside the region
     ], {"built": "test"})
+    village = dict(areaId="village", lat=32.01, lon=35.01, bbox=[32, 35, 32.02, 35.02],
+                   gridM=100, eyeM=1.8, minKm=1)
+    index = areas.AreaIndex(tmp / "areas.sqlite")
+    query = prebuild.requery(prebuild.stored_params(village), cfg, index)
+    check(query and query.get("area") == "auto" and "bbox" not in query, "replay small village as an area")
+    village.pop("areaId")
+    check("bbox" in prebuild.requery(prebuild.stored_params(village), cfg, index), "keep explicit box searches")
     qs = prebuild.region_area_queries({**cfg, "data_dir": str(tmp)}, [29.4, 34.2, 33.4, 35.95])
     check(len(qs) == 2, "the small city once (not its neighbourhoods) and the village; nothing abroad")
     check(all(q["area"] == "auto" for q in qs), "asked for as the website asks (area=auto)")
