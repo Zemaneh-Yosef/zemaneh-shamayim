@@ -591,6 +591,16 @@ curl 'http://127.0.0.1:8787/v1/horizon?lat=40.609283058016736&lon=-73.9682888186
 #               "polygons": [[[lon, lat, lon, lat, ...], [hole ...]], ...]}
 ```
 
+An area's horizon is large (Brooklyn 3.2 MB gzipped, Monsey 4.7 MB), most of it repeated field names and numbers
+that hardly change from one direction to the next. With `packed=1` it is sent as columns of whole-number steps
+(`server/horizon_pack.py`), exact to the last digit: 1.4 and 2.0 MB; with `base=0` too, without the base candidates
+that a caller with its own from `/v1/base` never reads: 0.9 MB both; and with `from` / `to`, only the directions the
+Sun passes on those dates, for a place's first visit: 0.08 and 0.18 MB for ten days. (Steps from the previous value
+pack better than differences from one fixed value or plain heights: 0.88 MB against 1.16 and 1.09 for Brooklyn.)
+A part gives the whole's times to the last digit because it is cut only at multiples of `block` entries, where the
+website starts tracing a new run of ridges, and carries each whole profile's lowest floor, the surface its rays may
+come down to; without those two, times moved by up to 0.03 s. A caller that doesn't ask gets the answer as before.
+
 Big areas get a coarser grid (`terrain.max_candidates` spots in all), so a 25 km city is searched on a ~1 km
 grid, and its peaks (up to one per 1 km square) are added to it. Every one is traced in full: such a city takes
 tens of minutes of one core, once.

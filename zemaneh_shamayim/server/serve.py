@@ -4,6 +4,7 @@
     GET /v1/path-profiles?lat=40.71&lon=-74.01[&from=2026-10-05][&days=8][&ensemble=1][&typical=1]
     GET /v1/horizon?lat=31.7486&lon=35.2374[&radius_km=0.8 | &bbox=S,W,N,E][&grid_m=100][&eye=1.8][&height=..][&min_km=1][&moon=1]
     GET /v1/horizon?lat=40.609283058016736&lon=-73.96828881865329&area=auto[&radius_km=..][&outline=1]   (the official area containing the point; area=finest: its finest unit; outline=1 adds its polygons)
+    GET /v1/horizon?<the same query>&packed=1[&base=0][&from=2026-12-24&to=2027-01-04&block=16]   (a third the size; from / to: only the directions the Sun passes on those dates; see horizon_pack.py)
     GET /v1/terrain-version?<the same query as /v1/horizon>   ({"fine": ..., "layers": ..., "algo": ...}: is a stored horizon current?)
     GET /v1/base?lat=40.609283058016736&lon=-73.96828881865329&height=12.5   (base-level candidates for this eye, every 0.5 degrees of azimuth)
     GET /v1/area?lat=40.609283058016736&lon=-73.96828881865329[&area=finest][&outline=1]
@@ -99,6 +100,7 @@ import numpy as np
 
 from zemaneh_shamayim.areas import areas
 from zemaneh_shamayim.server import cdn
+from zemaneh_shamayim.server import horizon_pack
 from zemaneh_shamayim.weather import climate_envelope
 from zemaneh_shamayim.weather import climatology
 from zemaneh_shamayim.terrain import dem_layers
@@ -117,8 +119,10 @@ log = logging.getLogger("serve")
 
 # gzip level for answers made per request: 6 is within a few percent of 9's size at a fraction of its time
 GZIP_LEVEL = 6
-# areas' answers kept in memory (Horizons.with_extra), bytes in all
+# areas' answers kept in memory (Horizons.with_extra, Horizons.packed), bytes in all
 EXTRA_CACHE_BYTES = 64 * 2 ** 20
+# one horizon at a time is packed: it is Python's work, no quicker side by side, and a large one parsed takes ~200 MB
+PACKING = threading.Lock()
 
 
 def public_error(msg: str, cfg: dict) -> str:
@@ -594,6 +598,24 @@ def fine_box(p: dict, fine_km: float) -> tuple[float, float, float, float]:
     return s - dlat, w - dlon, n + dlat, e + dlon
 
 
+def kept_answer(horizons: "Horizons", key: tuple) -> bytes | None:
+    """An answer kept in horizons.extra_cache, now its most recently used."""
+    with horizons.extra_lock:
+        hit = horizons.extra_cache.get(key)
+        if hit is not None:
+            horizons.extra_cache.move_to_end(key)
+        return hit
+
+
+def keep_answer(horizons: "Horizons", key: tuple, out: bytes) -> None:
+    """Keeps an answer, dropping the longest unused past EXTRA_CACHE_BYTES or 256 of them."""
+    with horizons.extra_lock:
+        horizons.extra_cache[key] = out
+        held = sum(map(len, horizons.extra_cache.values()))
+        while held > EXTRA_CACHE_BYTES or len(horizons.extra_cache) > 256:
+            held -= len(horizons.extra_cache.popitem(last=False)[1])
+
+
 class Horizons:
     """Terrain horizons, computed on demand and cached as gzip JSON files.
 
@@ -725,10 +747,34 @@ class Horizons:
     def get_ex(self, q: dict, extra: dict | None = None, max_bbox_km: float | None = None) -> tuple[bytes, bool]:
         """(get()'s answer, partial): partial when a fine-terrain chunk it needed could not be built, so the
         answer is not kept and the next request (after a while) builds it again: not for caches to keep long."""
+        ask = horizon_pack.Ask.of(q)
         body, partial = self.compute_ex(q, max_bbox_km)
+        if ask:
+            return self.packed(body, ask, extra or {}), partial
         if extra:
             body = self.with_extra(body, extra)
         return body, partial
+
+    def packed(self, body: bytes, ask: "horizon_pack.Ask", extra: dict) -> bytes:
+        """The stored answer in horizon_pack's form with `extra`'s fields, made once and kept in memory as with_extra's;
+        one that form can't hold exactly is sent as it is."""
+        key = (hashlib.sha1(body).digest(), repr(ask) + json.dumps(extra, separators=(",", ":")))
+        out = kept_answer(self, key)
+        if out is not None:
+            return out
+        with PACKING:
+            out = kept_answer(self, key)                   # made while this one waited
+            if out is not None:
+                return out
+            raw = gzip.decompress(body)
+            try:
+                res = horizon_pack.pack(json.loads(raw), ask, horizon_pack.content_id(raw))
+            except horizon_pack.NotExact as e:
+                log.warning("a horizon sent unpacked: %s", e)
+                return self.with_extra(body, extra) if extra else body
+            out = gzip.compress(json.dumps({**res, **extra}, separators=(",", ":")).encode(), GZIP_LEVEL, mtime=0)
+            keep_answer(self, key, out)
+        return out
 
     def with_extra(self, body: bytes, extra: dict) -> bytes:
         """The stored answer with `extra`'s fields added (the area), made once per answer and area and kept in
@@ -738,21 +784,15 @@ class Horizons:
         are those json.dumps({**res, **extra}) gave; gzip's timestamp is 0, so the same answer is the same bytes."""
         tail = json.dumps(extra, separators=(",", ":"))
         key = (hashlib.sha1(body).digest(), tail)
-        with self.extra_lock:
-            hit = self.extra_cache.get(key)
-            if hit is not None:
-                self.extra_cache.move_to_end(key)
-                return hit
+        hit = kept_answer(self, key)
+        if hit is not None:
+            return hit
         raw = gzip.decompress(body).rstrip()
         if not (raw.endswith(b"}") and tail.startswith("{")):
             raise ValueError("a stored horizon is not a JSON object")
         sep = b"" if raw == b"{}" or tail == "{}" else b","
         out = gzip.compress(raw[:-1] + sep + tail[1:].encode(), GZIP_LEVEL, mtime=0)
-        with self.extra_lock:
-            self.extra_cache[key] = out
-            held = sum(map(len, self.extra_cache.values()))
-            while held > EXTRA_CACHE_BYTES or len(self.extra_cache) > 256:
-                held -= len(self.extra_cache.popitem(last=False)[1])
+        keep_answer(self, key, out)
         return out
 
     def fine_version(self, p: dict) -> str | None:
@@ -1508,7 +1548,7 @@ def resolve_area(index: areas.AreaIndex, cfg: dict, q: dict):
         return rest, {"area": None, "areaNote": f"{a['name']} is {a['radiusKm']:g} km from centre to corner, "
                                                 f"over terrain.max_area_radius_km ({cap:g}); used the request "
                                                 f"as given"}, None
-    run = {k: v for k, v in q.items() if k in ("grid_m", "eye", "min_km", "moon")}
+    run = {k: v for k, v in q.items() if k in ("grid_m", "eye", "min_km", "moon", *horizon_pack.QUERY)}
     run["bbox"] = [",".join(f"{v:.5f}" for v in a["bbox"])]
     return run, {"area": areas.public(a, want_outline(q))}, cap
 
