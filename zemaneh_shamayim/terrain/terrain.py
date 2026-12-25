@@ -894,6 +894,18 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
     return [(la, lo) for _, la, lo in kept], np.array([h for h, _, _ in kept])
 
 
+def sunrise_candidate(spot, horizon: dict) -> dict:
+    """Lossless flat sunrise records for sampled observers outside the two-sided shortlist."""
+    rays = []
+    for ray in horizon["sunrise"]:
+        alternates = ray.get("alternates", ())
+        rays.extend((ray["azimuthDeg"], ray["distanceKm"], ray["heightM"], ray["floorM"], len(alternates)))
+        for pair in alternates:
+            rays.extend(pair)
+    return {"lat": spot[0], "lon": spot[1], "ground": horizon["ground"], "height": horizon["height"],
+            "rays": rays}
+
+
 def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None, polygons=None,
                    grid_m: float = 100.0, eye: float = EYE_M, min_km: float = 1.0, max_km: float = 150.0,
                    max_candidates: int | None = None, moon: bool = False, moon_percentile: float = 90.0,
@@ -913,6 +925,7 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     to tens of seconds from tracing every spot (docs/how-it-works.md, Areas).
     With moon, also the composite moon horizon at moon_percentile (see moon_horizon), over the grid alone: the
     Moon uses the area's grid. When no dry grid sample qualifies, use the eligible peaks.
+    With polygons, sunriseCandidates adds every remaining sampled observer for time comparisons.
     polygons restricts observers only. Terrain outside the area can still block the view.
     all_spots: every candidate with its full horizon, kept or not (for checking the choice against them all:
     make_horizon.py --all-spots).
@@ -982,6 +995,9 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     points.sort(key=lambda q: -sum(((b - a) % 360) for r in q["wins"].values() for a, b in r))
     out = {"candidates": len(cands), "gridM": round(grid_m, 1), "peaks": len(peaks), "mosaicKm": MOSAIC_KM,
            "fullHorizons": True, "points": points}
+    if observers is not None and not all_spots:
+        # A standard-angle winner can still be farther west and see the Sun later.
+        out["sunriseCandidates"] = [sunrise_candidate(cands[i], hz) for i, hz in enumerate(full) if i not in wins]
     if moon:
         if not grid:  # a narrow area may have only DEM samples
             grid, graw = peaks, praw

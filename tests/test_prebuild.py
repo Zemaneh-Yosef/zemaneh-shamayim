@@ -79,8 +79,10 @@ def api_part(tmp: Path):
             with urllib.request.urlopen(f"{api}/v1/horizon?{q}", timeout=600) as r:
                 body = json.load(r)
                 if "area=auto" in q:
+                    observers = body["points"] + body["sunriseCandidates"]
+                    check(len(observers) == body["candidates"], "all sunrise observers accounted for")
                     check(body["points"] and all(areas.area_contains(city, p["lat"], p["lon"])
-                                                 for p in body["points"]), "all observers inside the polygon")
+                                                 for p in observers), "all observers inside the polygon")
         hdir = tmp / "data" / "horizons"
         before = {f.name: f.stat().st_mtime_ns for f in hdir.glob("*.json.gz")}
         check(len(before) == len(asked), f"{len(asked)} horizons in the cache")

@@ -48,6 +48,34 @@ class ObserverTests(unittest.TestCase):
                                             step_deg=.001, observers=mask)
         np.testing.assert_allclose(sorted(x for _, x in peaks), [.002, .012])
 
+    def test_official_sunrise_keeps_nonwinning_rays(self):
+        west, east = (0, .001), (0, .00200001)
+        def trace(tiles, lat, lon, **kwargs):
+            ray = dict(azimuthDeg=90, distanceKm=10, heightM=lon * 1000,
+                       floorM=-1, alternates=[[11, 2], [12, 3]])
+            return dict(lat=lat, lon=round(lon, 6), ground=0, height=1.8, sunrise=[ray], sunset=[ray])
+
+        def search(**kwargs):
+            return terrain.vantage_search(Ground(), 0, 0, bbox=[0, 0, .004, .004], **kwargs)
+
+        polygon = [[square(0, 0, .004, .004)]]
+        with patch.multiple(terrain, candidate_grid=lambda *a, **kw: [west, east],
+                            peak_candidates=lambda *a, **kw: ([], np.array([])),
+                            steps_for=lambda *a, **kw: [], angle_deg_fn=lambda *a: None,
+                            sun_azimuth_ranges=lambda *a: {"sunrise": (), "sunset": ()},
+                            horizon_for_point=trace):
+            result = search(polygons=polygon)
+            self.assertEqual(len(result["points"]), 1)
+            self.assertEqual(result["points"][0]["lon"], west[1])
+            extra, = result["sunriseCandidates"]
+            self.assertEqual(extra["lon"], east[1])
+            self.assertEqual(extra["rays"], [90, 10, east[1] * 1000, -1, 2, 11, 2, 12, 3])
+            self.assertNotIn("sunset", extra)
+            self.assertNotIn("sunriseCandidates", search())
+            all_points = search(polygons=polygon, all_spots=True)
+            self.assertEqual(len(all_points["points"]), result["candidates"])
+            self.assertNotIn("sunriseCandidates", all_points)
+
     def test_no_unqualified_centre(self):
         with patch.object(terrain, "candidate_grid", return_value=[(0, 0)]), patch.object(
                 terrain, "peak_candidates", return_value=([], np.array([]))):

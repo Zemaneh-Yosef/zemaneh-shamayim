@@ -202,7 +202,20 @@ calculator adds Earth curvature and refraction for the day's air.
   slope: it is the highest place the area has. The Mosaic Search has no cap on its peaks, and none is set
   here. Every spot's eye is its ground + `eye` (1.8 m).
 
-  Every candidate's horizon is then computed in full, as for a single point (every 0.1°, the full distance
+  **Official-area sunrise.** A lower horizon angle alone cannot establish an earlier clock time.
+  Longitude changes the time of local sunrise, and eye height, weather and the slant of the Sun's
+  path can change the ordering. Keep all sampled observers for sunrise. The existing `points` hold
+  both sides of the standard-angle winners. `sunriseCandidates` holds the remaining observers
+  once each, without duplicating sunsets or base annotations. Each has lat, lon, ground, height
+  and a flat `rays` array. Each record contains azimuth in degrees, distance in km, terrain height
+  and floor in metres, alternate count, then that many distance/height pairs in the same units.
+  Values retain the same rounding as `points`. The two lists together contain `candidates` observers.
+  The extra list is unnecessary with `--all-spots` and absent for direct box, radius and point searches.
+  Clients must compare event times over both lists. Only a time bound may skip an observer.
+  This increases transfer, storage and daily computation. Deploy the server first, purge area
+  horizon caches, then update clients. Older clients only see the original shortlist.
+
+  **Radius and explicit box searches.** Every candidate's horizon is computed in full, as for a single point (every 0.1°, the full distance
   steps, crests refined), and every spot whose horizon is the lowest (in standard refraction) at one of those
   azimuths is kept, with both its sides whole (`fullHorizons`); `wins` says where it is the lowest. The
   calculator traces every kept spot, from its own position and height, and takes the earliest sunrise
@@ -592,10 +605,9 @@ qualify, including separate islands and excluding holes. Membership follows the 
 rule as area lookup. Apply it before choosing each mosaic maximum and checking nearby peaks.
 The grid also supplies the Moon composite, falling back to the sampled peaks if the grid is empty. Outside terrain remains visible along every
 ray. If no dry sample qualifies, report a failed search instead of inventing a central observer.
-Explicit box and radius searches keep their existing semantics. Sampling and azimuth pruning
-still approximate the earliest visible time.
+Explicit box and radius searches keep their existing semantics. The grid and peak search still sample a finite set of locations.
 
-The horizon and terrain-version responses identify the selected geometry with `terrain.boundary`
+The horizon and terrain-version responses identify the selected geometry and observer selection rule with `terrain.boundary`
 (or top-level `boundary` for terrain-version). Changing a ring invalidates the cached search
 even when the box stays fixed. Cached params include `areaId` so prebuilding a small
 village replays its area search even when a direct box request would fit the size limit. Full outlines increase database size and outline transfer costs.

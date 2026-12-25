@@ -594,6 +594,7 @@ def horizon_key_params(params: dict) -> dict:
     return {k: v for k, v in params.items() if k != "polygons"}
 
 
+AREA_SELECTION = "all-sampled-sunrises"  # part of the official search fingerprint
 LAYER_POLICY_VERSION = "ground-first-1"  # invalidate horizons built via direct Skadi fallback
 
 
@@ -712,7 +713,7 @@ class Horizons:
         if isinstance(q, AreaQuery):
             p["area_id"] = q.area["id"]
             p["polygons"] = q.area["polygons"]
-            geometry = json.dumps([q.area["id"], bbox, p["polygons"]], separators=(",", ":"))
+            geometry = json.dumps([AREA_SELECTION, q.area["id"], bbox, p["polygons"]], separators=(",", ":"))
             p["boundary"] = hashlib.sha256(geometry.encode()).hexdigest()
         if p["radius_km"] > 0 or bbox:
             p["height"] = None                 # each vantage point stands on its own ground
