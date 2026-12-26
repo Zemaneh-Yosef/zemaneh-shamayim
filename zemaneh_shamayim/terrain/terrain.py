@@ -62,6 +62,7 @@ from pathlib import Path
 import numpy as np
 
 from zemaneh_shamayim.common import load_npy
+from zemaneh_shamayim.areas.observers import ObserverMask
 from zemaneh_shamayim.terrain import kernel, sea
 
 log = logging.getLogger("terrain")
@@ -69,11 +70,15 @@ log = logging.getLogger("terrain")
 # Bump when a change here alters the horizons computed from the same terrain data (selection, sampling,
 # floors, ...): it is part of serve.py's cache key, so cached horizons are recomputed. Version 1 leaves the
 # key as it always was, so existing caches stay valid.
-ALGO_VERSION = 7                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
+ALGO_VERSION = 8                    # 2: alternates; 3: floorM; 4: ranges past high horizons, crests refined;
                                     # 5: groundM, and the base level's candidates (terrain_base.py);
                                     # 6: eye 1.8 m; vantage spots: the grid and the peaks, each traced in
                                     # full, every spot lowest in some direction kept, horizons uncut
                                     # 7: alternates every 0.05 of k
+                                    # 8: vantage spots lowest for any refraction, from one place; observers
+                                    # inside the official outline; ground models before surface ones
+
+DRY_TOLERANCE_M = 3.0              # allow small elevation errors near the water surface
 
 # The observer's eye above the ground where no height is given: ChaiTables' "typical 1.8 m for observer
 # height" (chaimkeller/software: hgtobs = 1.8 in rdhalba4.c, netzski6.c and MapModule.bas; the question in
@@ -150,8 +155,8 @@ class Tiles:
     """Elevation tiles: local folder first, then download (if allowed); absent tile = open sea (0 m).
 
     With layered_dir, merged bare-earth tiles (dem_layers.py, float32 .npy on the same grid) are used
-    wherever they exist; `builder` (optional) is called to make a missing one. Without them, or if
-    building fails, the skadi tiles are used as before.
+    wherever they exist; `builder` (optional) is called to make a missing one. Where it can't, the skadi tile stands in
+    until the next try (dem_layers.RETRY_S) and failed_layers() tells: what is made from it is not to be kept.
     """
 
     fine = None                                            # dem_layers.FineTiles for the near range, if set
@@ -172,6 +177,8 @@ class Tiles:
         self.sea_tiles: set[str] = set()
         self.layered_dir = Path(layered_dir) if layered_dir else None
         self.builder = builder
+        self.retry_deadlines: dict[str, float] = {}         # tiles to load again: provisional, or not built
+        self.layer_failures: dict[str, float] = {}          # merged tile that couldn't be built -> when
         self.layered_used = 0                              # tiles served from merged data (for logs / tests)
 
     def _load_layered(self, lat_i: int, lon_i: int):
@@ -180,21 +187,28 @@ class Tiles:
             return None
         f = self.layered_dir / f"{tile_name(lat_i, lon_i)}.npy"
         built = f.exists() or f.with_suffix(".sea").exists() or f.with_suffix(".plain").exists()
-        if built and self.builder is not None and f.with_suffix(".provisional").exists():
-            try:                                           # built without an unreachable source: the builder
-                return self.builder.build(lat_i, lon_i)    # retries it once its hour is up
-            except Exception as e:
-                log.warning("could not rebuild provisional tile %s (%s)", tile_name(lat_i, lon_i), e)
-        if f.exists():
-            return load_npy(f)
-        if built:                                          # all sea, or no source has data: the skadi tile
-            return None
-        if self.builder is not None:
+        if self.builder is not None and (not built or f.with_suffix(".provisional").exists()):
+            name = tile_name(lat_i, lon_i)
             try:
-                return self.builder.build(lat_i, lon_i)
+                a = self.builder.build(lat_i, lon_i)
+                self.layer_failures.pop(name, None)
+                return a
             except Exception as e:                         # never fail a request over the better data
-                log.warning("could not build merged tile %s (%s); using skadi", tile_name(lat_i, lon_i), e)
-        return None
+                log.warning("could not build merged tile %s (%s); using %s for now", name, e,
+                            "the one there" if f.exists() else "skadi")
+                self.layer_failures[name] = time.time()
+        return load_npy(f) if f.exists() else None
+
+    def failed_layers(self, tiles) -> list[str]:
+        """Which of these (lat_i, lon_i) were read from a stand-in, as their merged tile couldn't be built."""
+        return [n for n in (tile_name(*t) for t in tiles) if n in self.layer_failures]
+
+    def _expire_provisional(self, name: str) -> None:
+        """Under self.lock. Avoid checking the filesystem for each ray sample."""
+        if name in self.retry_deadlines and time.time() >= self.retry_deadlines[name]:
+            del self.retry_deadlines[name]
+            self.cache.pop(name, None)
+            self.sea_tiles.discard(name)
 
     def _load(self, name: str):
         unpacked = self.folder / f"{name}.npy"
@@ -255,6 +269,7 @@ class Tiles:
         downloaded (up to minutes) holds a lock of its own, so readers of tiles already in memory never wait."""
         name = tile_name(lat_i, lon_i)
         with self.lock:
+            self._expire_provisional(name)
             if name in self.cache:
                 self.cache.move_to_end(name)
                 return self.cache[name]
@@ -269,6 +284,11 @@ class Tiles:
                 layered = a is not None
                 if not layered:
                     a = self._load(name)
+                deadline = None
+                if self.builder is not None and self.layered_dir is not None:
+                    from zemaneh_shamayim.terrain.dem_layers import RETRY_S, retry_at
+                    failed = self.layer_failures.get(name)
+                    deadline = failed + RETRY_S if failed else retry_at(self.layered_dir / f"{name}.provisional")
             except BaseException:
                 with self.lock:
                     self.loading.pop(name, None)
@@ -279,8 +299,11 @@ class Tiles:
                 if a is None:
                     self.sea_tiles.add(name)
                 self.cache[name] = a
+                if deadline is not None:
+                    self.retry_deadlines[name] = deadline
                 if len(self.cache) > self.max:
-                    self.cache.popitem(last=False)
+                    evicted, _ = self.cache.popitem(last=False)
+                    self.retry_deadlines.pop(evicted, None)
                 self.loading.pop(name, None)
             return a
 
@@ -813,7 +836,8 @@ def dem_step_deg(tiles: Tiles, lat: float, lon: float) -> float:
 
 def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 0.0, bbox=None,
                     floor: float = 0.0, mosaic_km: float = MOSAIC_KM, reach: float = PEAK_REACH,
-                    max_peaks: int | None = None, step_deg: float | None = None):
+                    max_peaks: int | None = None, step_deg: float | None = None,
+                    observers: ObserverMask | None = None):
     """The area's vantage spots, found as ChaiTables' Mosaic Search finds them (see MOSAIC_KM): its heights
     sampled at the terrain's own spacing (dem_step_deg), squares mosaic_km on a side from its south-west
     corner, the highest dry point of each square, kept when it is a true peak and the higher of any two within
@@ -838,9 +862,12 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
             continue
         LA, LO = np.meshgrid(la, lons, indexing="ij")
         H = tiles.ground_heights(LA.ravel(), LO.ravel()).reshape(LA.shape)
-        ok = H >= floor - 3.0                     # not in the sea / a bay (as vantage_search's spots)
+        ok = H >= floor - DRY_TOLERANCE_M         # not in the sea / a bay (as vantage_search's spots)
         if bbox is None:
             ok &= np.hypot((LA - lat) * M_PER_DEG, (LO - lon) * kx) <= radius_km * 1000 + 1e-6
+        if observers is not None:
+            for row, y in zip(ok, la):
+                row &= observers.row(y, lons)
         H = np.where(ok, H, -np.inf)
         for ix in range(nx):
             cols = np.where(col_of == ix)[0]
@@ -861,6 +888,9 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
     for h, la, lo in tops:
         ys = np.concatenate([la + k * step, la - k * step, np.full(2 * len(kl), la)])
         xs = np.concatenate([np.full(2 * len(k), lo), lo + kl * step, lo - kl * step])
+        if observers is not None:
+            eligible = observers.points(ys, xs)
+            ys, xs = ys[eligible], xs[eligible]
         if not len(ys) or tiles.ground_heights(ys, xs).max() <= h:
             valid.append((h, la, lo))
     # the uniqueness check: of two peaks nearer than reach * mosaic_km, the higher (the earlier on a tie)
@@ -880,14 +910,41 @@ def peak_candidates(tiles: Tiles, lat: float, lon: float, *, radius_km: float = 
     return [(la, lo) for _, la, lo in kept], np.array([h for h, _, _ in kept])
 
 
-def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None,
+def lowest_spots(horizons: list[dict], side: str) -> dict[int, list[float]]:
+    """{index: azimuths where it is the lowest} of the horizons that are the lowest at some azimuth for some
+    refraction coefficient (K_SELECT or one of K_REFINE), each by its highest point there, alternates counted.
+
+    All are compared in the directions of the first spot: the vertical of a spot s metres away towards bearing
+    B leans s/R * cos(azimuth - B) towards the azimuth, and the Sun stands that much higher there (as in
+    moon_horizon)."""
+    lat0, lon0 = horizons[0]["lat"], horizons[0]["lon"]
+    az = [q["azimuthDeg"] for q in horizons[0][side]]              # the same azimuths for every spot
+    north, east = np.cos(np.radians(az)), np.sin(np.radians(az))
+    curve = np.array([(1 - k) / (2 * R_EARTH) for k in (K_SELECT, *K_REFINE)])[:, None]
+    low = np.full((len(curve), len(az)), np.inf)
+    who = np.zeros(low.shape, dtype=int)
+    for i, hz in enumerate(horizons):
+        entries = hz[side]
+        lean = (math.radians(hz["lat"] - lat0) * north
+                + math.radians((hz["lon"] - lon0 + 180) % 360 - 180) * math.cos(math.radians(lat0)) * east)
+        at = [j for j, q in enumerate(entries) for _ in range(1 + len(q.get("alternates", ())))]
+        d, h = np.array([pt for q in entries for pt in ((q["distanceKm"], q["heightM"]), *q.get("alternates", ()))]).T
+        d = d * 1000
+        first = np.flatnonzero(np.diff(at, prepend=-1))            # where each azimuth's points start
+        ang = np.maximum.reduceat((h - hz["height"]) / d - d * curve, first, axis=1) - lean
+        lower = ang < low
+        low[lower], who[lower] = ang[lower], i
+    return {int(i): [az[j] for j in np.flatnonzero((who == i).any(axis=0))] for i in np.unique(who)}
+
+
+def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None, polygons=None,
                    grid_m: float = 100.0, eye: float = EYE_M, min_km: float = 1.0, max_km: float = 150.0,
                    max_candidates: int | None = None, moon: bool = False, moon_percentile: float = 90.0,
                    all_spots: bool = False, progress=None, threads: int = 1) -> dict:
     """Spots within radius_km of (lat, lon), or inside bbox (south, west, north, east), whose horizon is
-    the lowest in some sunrise / sunset direction, each with its full horizon (every direction of the area's
-    ranges, uncut) and the azimuths where it is the lowest (wins): the client takes the earliest sunrise and
-    latest sunset among them, as ChaiTables takes among its vantage points.
+    the lowest in some sunrise / sunset direction for some refraction (lowest_spots), each with its full horizon
+    (every direction of the area's ranges, uncut) and the azimuths where it is the lowest (wins): the client
+    takes the earliest sunrise and latest sunset among them, as ChaiTables takes among its vantage points.
 
     The candidates are every dry spot of a grid_m grid (widened until max_candidates fit) and the area's peaks
     (peak_candidates, as ChaiTables' Mosaic Search finds them): the grid finds a lower spot facing a gap in the
@@ -898,7 +955,8 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     drops it where, by its own height's refraction, it still sees the Sun first: both put the result seconds
     to tens of seconds from tracing every spot (docs/how-it-works.md, Areas).
     With moon, also the composite moon horizon at moon_percentile (see moon_horizon), over the grid alone: the
-    Moon is for everyone in the area, not its peaks.
+    Moon uses the area's grid. When no dry grid sample qualifies, use the eligible peaks.
+    polygons restricts observers only. Terrain outside the area can still block the view.
     all_spots: every candidate with its full horizon, kept or not (for checking the choice against them all:
     make_horizon.py --all-spots).
     progress: called as progress(done, total) after each candidate is traced (make_horizon.py shows it).
@@ -909,15 +967,25 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     while max_candidates and len(grid) > max_candidates:
         grid_m *= math.sqrt(len(grid) / max_candidates) * 1.02
         grid = candidate_grid(lat, lon, radius_km=radius_km, bbox=bbox, grid_m=grid_m)
+    observers = ObserverMask(polygons) if polygons is not None else None
+    if observers is not None and grid:
+        eligible = observers.points(*np.asarray(grid).T)
+        grid = [spot for spot, keep in zip(grid, eligible) if keep]
     graw = tiles.ground_heights(np.array([c[0] for c in grid]), np.array([c[1] for c in grid])) \
         if grid else np.array([])
     # spots in the sea / a bay (below sea level where the area isn't a depression) can't be stood on
-    dry = graw >= floor - 3.0
-    if dry.any():
+    dry = graw >= floor - DRY_TOLERANCE_M
+    if observers is not None or dry.any():
         grid, graw = [c for c, k in zip(grid, dry) if k], graw[dry]
-    peaks, praw = peak_candidates(tiles, lat, lon, radius_km=radius_km, bbox=bbox, floor=floor)
+    peaks, praw = peak_candidates(tiles, lat, lon, radius_km=radius_km, bbox=bbox, floor=floor,
+                                  observers=observers)
     cands, raw = list(grid) + list(peaks), np.concatenate([graw, praw]) if len(praw) else graw
     if not cands:
+        if observers is not None:              # a sliver, or an outline off its land
+            log.warning("no dry spot inside the area's outline around %.4f, %.4f: its whole box searched", lat, lon)
+            return vantage_search(tiles, lat, lon, radius_km, bbox=bbox, grid_m=grid_m, eye=eye, min_km=min_km,
+                                  max_km=max_km, max_candidates=max_candidates, moon=moon,
+                                  moon_percentile=moon_percentile, all_spots=all_spots, progress=progress, threads=threads)
         grid, graw = [(lat, lon)], np.array([tiles.ground(lat, lon)])
         cands, raw = grid, graw
     grounds = np.maximum(raw, floor)
@@ -942,23 +1010,23 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
             pool.shutdown(cancel_futures=True)
     wins: dict[int, dict] = {}
     for side in ranges:
-        az = [q["azimuthDeg"] for q in full[0][side]]            # the same azimuths for every spot
-        ang = np.array([[((q["heightM"] - h["height"]) / (q["distanceKm"] * 1000)
-                          - q["distanceKm"] * 1000 / (2 * REFF)) for q in h[side]] for h in full])
-        best = np.argmin(ang, axis=0)
-        for p in np.unique(best):
-            wins.setdefault(int(p), {})[side] = _ranges([az[k] for k in np.where(best == p)[0]], 0.1)
+        for p, azs in lowest_spots(full, side).items():
+            wins.setdefault(p, {})[side] = _ranges(azs, 0.1)
     # each kept spot with both sides whole: one lowest only at sunset can still see the Sun rise first (by its
     # own height's refraction, or along the Sun's slanted path), and did in the checks
     points = []
     for p in (range(len(full)) if all_spots else wins):
         hz = full[p]
+        if observers is not None:  # coordinate rounding can move a point across the boundary
+            hz["lat"], hz["lon"] = cands[p]
         hz["wins"] = wins.get(p, {})
         points.append(hz)
     points.sort(key=lambda q: -sum(((b - a) % 360) for r in q["wins"].values() for a, b in r))
     out = {"candidates": len(cands), "gridM": round(grid_m, 1), "peaks": len(peaks), "mosaicKm": MOSAIC_KM,
            "fullHorizons": True, "points": points}
     if moon:
+        if not grid:  # a narrow area may have only DEM samples
+            grid, graw = peaks, praw
         out["moon"] = moon_horizon(tiles, lat, lon, grid, np.maximum(graw, floor) + eye, floor=floor,
                                    min_km=min_km, max_km=max_km, percentile=moon_percentile)
     return out
@@ -1041,7 +1109,7 @@ def _ranges(azs: list[float], step: float):
 
 
 def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None, *, radius_km: float = 0.0,
-                bbox=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
+                bbox=None, polygons=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
                 min_km: float = 1.0, max_km: float = 150.0, max_candidates: int | None = None,
                 moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None,
                 all_spots: bool = False, progress=None, threads: int = 1) -> dict:
@@ -1075,7 +1143,8 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
             res["moon"] = moon_horizon(tiles, lat, lon, [(lat, lon)], [hz["height"]], floor=fl,
                                        min_km=min_km, max_km=max_km, percentile=moon_percentile)
     else:
-        res = {"mode": "vantage", **vantage_search(tiles, lat, lon, radius_km, bbox=bbox, grid_m=grid_m, eye=eye,
+        res = {"mode": "vantage", **vantage_search(tiles, lat, lon, radius_km, bbox=bbox, polygons=polygons,
+                                                   grid_m=grid_m, eye=eye,
                                                    min_km=min_km, max_km=max_km, max_candidates=max_candidates,
                                                    moon=moon, moon_percentile=moon_percentile,
                                                    all_spots=all_spots, progress=progress, threads=threads)}

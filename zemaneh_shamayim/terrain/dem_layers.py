@@ -10,7 +10,7 @@ comes from the highest-priority source that has data there, e.g.
     (coasts, a local mirror)  ->  FABDEM (read from
     Bristol's zips over HTTP)  ->  ALOS AW3D30 outside forest (ESA WorldCover)  ->  skadi (SRTM, so in forest)
 
-A source with "if_unavailable": "skip" whose server can't be reached is left out of a tile, which is then
+An optional coarse source whose server cannot be reached is left out of a tile, which is then
 kept as provisional and rebuilt on its first use after RETRY_S; a source's "mask" leaves pixels of some
 land-cover classes to the next source (see Builder.merge).
 
@@ -69,9 +69,7 @@ MAX_PARALLEL_BUILDS = 3     # tiles (and, apart, fine chunks) one process builds
 
 
 class SourceError(RuntimeError):
-    """A source that should have data couldn't be read (network, corrupt file, bad config). The tile is
-    then NOT saved - a tile quietly built from the next-best source would be kept for good - and the
-    server uses its plain tiles for it until a later build succeeds."""
+    """An elevation source could not be read. Optional coarse layers can be retried later."""
 
 
 class DatumError(SourceError):
@@ -173,8 +171,31 @@ def _confirm_missing(path: str) -> bool:
         return False
 
 
-def enabled_sources(cfg_layers: dict | None) -> list[dict]:
-    return [s for s in (cfg_layers or {}).get("sources", []) if s.get("enabled", True) and s.get("paths")]
+def enabled_sources(cfg_layers: dict | None, *, fine: bool = False) -> list[dict]:
+    """Preserve order within each tier. Fine samples take precedence over coarse ground,
+    so a surface model can only be a last resort in the coarse merge."""
+    sources = (cfg_layers or {}).get("sources", [])
+    ground, surface = [], []
+    for source in sources:
+        if source.get("enabled", True) and source.get("paths"):
+            tier = surface if source.get("bare_earth") is False else ground
+            tier.append(source)
+    return ground if fine else ground + surface
+
+
+def retry_at(marker: Path) -> float | None:
+    """UTC epoch seconds when the provisional tile next needs a fresh read."""
+    try:
+        return marker.stat().st_mtime + RETRY_S
+    except FileNotFoundError:
+        return None
+
+
+def horizon_revision(out: Path, lat_i: int, lon_i: int):
+    """Expire a saved horizon once per due retry, even before a new tile has been built."""
+    rev = tile_rev(out, lat_i, lon_i)
+    deadline = retry_at(out / f"{terrain.tile_name(lat_i, lon_i)}.provisional")
+    return (rev, deadline) if deadline is not None and time.time() >= deadline else rev
 
 
 def signature(cfg_layers: dict | None) -> str | None:
@@ -397,9 +418,8 @@ class Builder:
         A source with "mask": {"paths": [...], "exclude": [classes]} gives up the pixels where the mask raster
         (e.g. ESA WorldCover, read by majority onto the grid) has one of those classes; they fall through to
         the next source. A source with "max_valid" gives up its pixels at or above that height (read as nodata,
-        before resampling), e.g. DeltaDTM's 30 m clip plateau. With `skipped` (a list), a source with
-        "if_unavailable": "skip" that can't be read is left out and its name appended to it, instead of failing
-        the merge."""
+        before resampling), e.g. DeltaDTM's 30 m clip plateau. With `skipped` (a list), unreadable sources are recorded
+        for retry unless explicitly required. Datum errors always abort the merge."""
         import rasterio
         from rasterio.warp import Resampling
 
@@ -420,7 +440,7 @@ class Builder:
                         tmp[np.isin(m, [float(c) for c in mask.get("exclude", [])])] = np.nan
                 except SourceError as e:
                     _forget_failures()
-                    if skipped is None or src.get("if_unavailable") != "skip" or isinstance(e, DatumError):
+                    if skipped is None or src.get("if_unavailable", "skip") != "skip" or isinstance(e, DatumError):
                         raise
                     log.warning("%s: leaving out %s for now (%s)", label, src["name"], e)
                     skipped.append(src["name"])
@@ -443,7 +463,7 @@ class Builder:
     def build(self, lat_i: int, lon_i: int, force: bool = False) -> "np.ndarray | None":
         """The merged tile (float32, N x N, row 0 = north edge), built and saved if not there yet;
         None for open sea (no source has data and there is no skadi tile), like Tiles.tile(). A provisional
-        tile (built without an unreachable "if_unavailable": "skip" source) is rebuilt once RETRY_S has passed."""
+        tile (built without an unreachable optional source) is rebuilt once RETRY_S has passed."""
         f = self.path(lat_i, lon_i)
         sea = f.with_suffix(".sea")
         prov = f.with_suffix(".provisional")
@@ -455,10 +475,8 @@ class Builder:
             return load_npy(f) if f.exists() else None
 
         def due() -> bool:                                 # a provisional tile whose hour is up
-            try:
-                return time.time() - prov.stat().st_mtime >= RETRY_S
-            except OSError:
-                return False
+            deadline = retry_at(prov)
+            return deadline is not None and time.time() >= deadline
 
         if not force and built() and not due():
             return stored()
@@ -614,7 +632,7 @@ FINE_VERSION = 2
 
 
 def fine_signature(cfg_fine: dict | None) -> str | None:
-    srcs = enabled_sources(cfg_fine)
+    srcs = enabled_sources(cfg_fine, fine=True)
     if not srcs:
         return None
     blob = json.dumps({"v": FINE_VERSION, "step": float(cfg_fine.get("step_arcsec", 1 / 3)),
@@ -650,14 +668,15 @@ class FineTiles:
         self.max_km = float(fine.get("max_km", 10.0))
         self.step = float(fine.get("step_arcsec", 1 / 3)) / 3600.0
         self.n = int(round(FINE_CHUNK_DEG / self.step)) + 1
-        self.names = [s["name"] for s in enabled_sources(fine)]
+        sources = enabled_sources(fine, fine=True)
+        self.names = [s["name"] for s in sources]
         base = Path(fine.get("dir") or Path(cfg["data_dir"]) / "dem-fine")
         self.dir = base / self.sig
         self.dir.mkdir(parents=True, exist_ok=True)
         self.builder = None
         if fine.get("auto_build", True):
             try:
-                self.builder = Builder(fine, self.dir, None)
+                self.builder = Builder({**fine, "sources": sources}, self.dir, None)
             except ImportError:
                 log.warning("terrain.fine needs rasterio to build chunks: only prebuilt ones are used")
         self._init_state(max_in_memory)

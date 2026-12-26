@@ -203,17 +203,24 @@ calculator adds Earth curvature and refraction for the day's air.
   here. Every spot's eye is its ground + `eye` (1.8 m).
 
   Every candidate's horizon is then computed in full, as for a single point (every 0.1°, the full distance
-  steps, crests refined), and every spot whose horizon is the lowest (in standard refraction) at one of those
-  azimuths is kept, with both its sides whole (`fullHorizons`); `wins` says where it is the lowest. The
-  calculator traces every kept spot, from its own position and height, and takes the earliest sunrise
-  (latest sunset), as ChaiTables takes the earliest among its vantage points. Checked against tracing every
-  candidate (six areas of 1.5 km radius - Beitar Illit, central Jerusalem, Monsey, Staten Island,
-  Pico-Robertson, Kew Gardens Hills - on SRTM, the 15th of every month of 2027, standard air): the same times
-  to within 0.4 s at sunrise and 1.9 s at sunset (Beitar), most days exactly. What stays is the choice by
-  standard refraction: from a different height the light bends differently, so the spot lowest by that
-  measure is not always the one that sees the Sun first; keeping every spot that is lowest anywhere, each
-  whole, covers that in all but those seconds. `make_horizon.py --all-spots` writes every candidate, and the
-  website's `_denoDebug/checkVantage.mjs` compares the two, to repeat the check on the server's own terrain.
+  steps, crests refined), and every spot that is the lowest at one of those azimuths for some refraction is
+  kept, with both its sides whole (`fullHorizons`); `wins` says where. "Lowest" is measured in the directions
+  of one place for the whole area: a spot 1 km nearer the sunrise sees the Sun 0.009° higher, 2-3 s
+  sooner. The refraction coefficients are those the crests are refined for (`K_REFINE`: -0.2 to 0.9, every
+  0.1) and the standard 0.13, each with the spot's `alternates`: air that bends light more lifts a far ridge
+  more than a near one, so which spot is lowest depends on the day. The calculator traces every kept spot,
+  from its own position and height, and takes the earliest sunrise (latest sunset), as ChaiTables takes the
+  earliest among its vantage points.
+
+  Checked in December 2026 against tracing every candidate that could win, in 18 official areas of North
+  America and Israel, every fifth day of a year: in standard air no difference anywhere, and in a week's
+  real forecasts (16 of them) at most 0.3 s (Toronto, sunset). Version 7 and before chose by the standard
+  coefficient alone and ignored position, and were up to 13.4 s off (Denver, sunrise in standard air).
+  Position alone still left 3.7 s there. A made-up strong inversion at the ground is the case that stays:
+  there the light to spots of different heights bends too differently for any one coefficient, and sunrise
+  was up to 44 s off in Lakewood and 36 s in Miami, with 23 coefficients as with 12. `make_horizon.py
+  --all-spots` writes every candidate, and the website's `_denoDebug/checkVantage.mjs` compares the two, to
+  repeat the check on the server's own terrain.
 
   What the earlier methods cost, in the same check: comparing the spots every 0.5° on a coarse sketch (coarse
   distance steps, no crest refinement) and sending each kept spot's horizon only 3° around where it wins
@@ -233,7 +240,9 @@ calculator adds Earth curvature and refraction for the day's air.
 The response's `terrain.algo` numbers these versions of the method: 3 added `alternates` and `floorM`, 4
 the widened directions and the crest refinement, 5 `groundM` and the base level's candidates, 6 the
 1.8 m eye and the vantage spots above (the grid and the peaks, each traced in full, horizons whole), 7
-alternates every 0.05 of the coefficient instead of five values.
+alternates every 0.05 of the coefficient instead of five values, 8 the spots lowest for any refraction, from one
+place, instead of standard refraction alone, observers inside the official outline, and ground models before
+surface ones.
 
 ### Caching, slow first answers and worker processes
 
@@ -364,7 +373,16 @@ no tile at all, the area is open sea. To work offline, put the tiles in `tiles_d
 The default tiles are bare earth only in the US (3DEP). Elsewhere they are SRTM, a surface model:
 buildings and forest count as terrain and raise the horizon (later sunrise, earlier sunset). With
 `terrain.layers.sources` set, every point of every line of sight takes its height from the first source
-in this list that has data there:
+in its priority tier that has data there. The configured order is preserved within each tier.
+Ground models are always tried before sources marked `"bare_earth": false`. Mark every surface
+model explicitly, including ALOS. The plain Skadi tile is last. Only ground models may supply
+fine chunks because a fine value overrides even a valid coarse ground measurement.
+
+The table shows the example configuration. If FathomDEM is available locally, keep its configured
+position among ground models. It requires separately supplied data. An installed source can have
+gaps, and DeltaDTM here only supplies low coastal ground. The API's `terrain.sources` lists eligible
+sources. Check `dem_layers info` for actual tile shares. Neither identifies the source of a
+particular ridge. Surface fallback can still include buildings or trees.
 
 | order | source | covers | notes |
 |---|---|---|---|
@@ -456,19 +474,24 @@ Changing it recomputes the stored horizons (`sea` in their key and in `/v1/terra
 
 The shift is computed every 0.0025° and interpolated (within 1 cm of computing each pixel: tests/test_datum.py).
 
-With `auto_build: true` (and rasterio installed) missing tiles are built during the first request that
-needs them. Without rasterio, only prebuilt tiles are used and everything else falls back to the default
-tiles. Safety: a source that doesn't cover a tile (no file there) is skipped quietly, but any other failure
-(network, corrupt file, a configured file missing) aborts that tile's build - nothing is saved, the
-default tiles are used, and it is retried next time. A remote file counts as missing only when its server
-says so (404, or S3's 403 `<Error>`; for a file inside a remote zip, when the zip's table of contents has no
-such file): no answer, a 5xx or a refusing proxy is a failure.
+With `auto_build: true` and rasterio installed, missing tiles are built during the first request
+that needs them. Prebuilt-only installations use plain tiles where merged files are missing. A source outside its
+coverage falls through normally. A read failure during a coarse merge falls through provisionally
+so the next available ground model can still supply each missing cell. The tile records skipped
+sources in `provisional_without`. This can cost another remote read during an outage.
+Use `"if_unavailable": "fail"` to require a source. When a tile can't be built at all (a datum error, a
+required source out of reach), the default tile stands in for an hour and the horizon made with it is
+partial: sent (`terrain.layers` ending in `-partial`, cached for 10 minutes) but not stored, so it is made
+again once the tile can be built.
+Fine chunk failures leave the merged coarse terrain in effect.
 
-A source with `"if_unavailable": "skip"` (FABDEM and ALOS in the example) is the exception: when it can't be
-read, the tile is built from the sources after it and kept, marked provisional (`<tile>.provisional`,
-`"provisional_without"` in `dem_layers.py info`), as that is still better than the default tiles alone. On its
-first use an hour later it is rebuilt; if the source answers, the provisional mark goes, and the tile's
-revision rises if its heights changed. A source's `"mask"` (`paths` to a land-cover raster, read by
+After the retry interval, a provisional tile can be retried even with a warm in-memory tile and
+a saved horizon. A successful repair that changes heights raises the tile revision. When upgrading,
+restart workers, purge cached terrain responses and prebuild high-traffic horizons. Verify the
+surface flags and source paths in the deployed configuration. Reordering sources across tiers
+changes the merged tile signature. Existing correctly ordered ground tiles can be reused.
+
+A source's `"mask"` (`paths` to a land-cover raster, read by
 majority onto the grid, and the classes to `exclude`) gives up those pixels to the next source; it is part
 of the signature. So is `"max_valid"` (DeltaDTM in the example): the source's values at or above it are read
 as nodata, before resampling, and fall through to the next source. `"min_valid"` does the same below a value
@@ -575,12 +598,31 @@ send), gets the request as given (here the 0.8 km radius) with `"area": null` an
 Most of a country whose municipalities are bigger than that (Russia's districts, Saudi Arabia's
 governorates) falls back this way.
 
+For a resolved area the box lays out the search grid. Only observers inside the stored polygons
+qualify, including separate islands and excluding holes. Membership follows the same even-odd
+rule as area lookup. Apply it before choosing each mosaic maximum and checking nearby peaks.
+The grid also supplies the Moon composite, falling back to the sampled peaks if the grid is empty. Outside terrain remains visible along every
+ray. If no dry sample lies inside the outline (a sliver, or an outline off its land), the whole box is searched.
+Explicit box and radius searches keep their existing semantics. Sampling and azimuth pruning
+still approximate the earliest visible time.
+
+The horizon and terrain-version responses identify the selected geometry with `terrain.boundary`
+(or top-level `boundary` for terrain-version). Changing a ring invalidates the cached search
+even when the box stays fixed. Cached params include `areaId` so prebuilding a small
+village replays its area search even when a direct box request would fit the size limit. Full outlines increase database size and outline transfer costs.
+For rollout, rebuild areas in staging with `--replace --restart` and the default zero tolerance. Check
+source coverage and failed imports before replacing areas.sqlite, restart the service, invalidate
+cached area, horizon and terrain-version responses and prebuild popular areas. Check that both
+endpoints agree on the boundary and each returned observer passes area_contains before releasing
+the client. Keep the old database and service revision together for rollback. Rebuilding preserves
+the supplied geometry and cannot correct omissions or generalization in the original dataset.
+
 The `area` in an answer is `{"id", "name", "kind", "level", "source", "country", "bbox", "radiusKm"}` without
 the boundary, and neighbouring areas' boxes overlap. A client that stores the answer and wants to reuse it for
 later fixes adds `outline=1` (to `/v1/horizon`, `/v1/terrain-version` or `/v1/area`): `area` then also
 carries `polygons`, exactly as `areas.sqlite` stores them (a list of polygons, each a list of rings, outer
-ring first then holes, each ring a flat `[lon, lat, lon, lat, ...]` list; already simplified to ~25 m by
-`build_areas.py` and sent as is). A point shares the stored answer when an even-odd test over all the rings
+ring first then holes, each ring a flat `[lon, lat, lon, lat, ...]` list; every vertex of the source, to 6
+decimals (0.1 m), unless simplified with `--simplify-m`). A point shares the stored answer when an even-odd test over all the rings
 of any polygon (`areas.area_contains`) puts it inside. The horizon is computed and cached the same either
 way (and once for both rules when they pick the same area), and without `outline=1` an answer carries no
 polygons. `/v1/terrain-version` adds `area` (or `"area": null` and `areaNote`) only with `outline=1`.

@@ -140,7 +140,8 @@ def main():
         tiles_dir = write_sources(tmp)
         layers = {"dir": str(tmp / "layers"), "auto_build": True, "sources": [
             {"name": "israel-dtm", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "israel_dtm.tif")]},
-            {"name": "fabdem", "vertical_crs": "EPSG:3855", "paths": [str(tmp / "fabdem" / "{name}_FABDEM_V1-2.tif")]},   # per-tile template
+            {"name": "fabdem", "vertical_crs": "EPSG:3855", "if_unavailable": "fail",
+             "paths": [str(tmp / "fabdem" / "{name}_FABDEM_V1-2.tif")]},   # per-tile template
         ]}
         cfg = {"data_dir": str(tmp), "terrain": {"tiles_dir": str(tiles_dir), "tiles_url": "", "layers": layers,
                                                   "max_km": 150.0}}
@@ -193,6 +194,7 @@ def main():
         check(aborted and not builder.path(31, 34).exists(), "unreadable source file -> build aborted, no tile saved")
         t2 = terrain.Tiles(tiles_dir, None, layered_dir=dem_layers.layers_dir(cfg), builder=builder)
         check(t2.tile(31, 34) is None and t2.layered_used == 0, "Tiles then falls back to the plain tiles")
+        check(t2.failed_layers([(31, 34), (31, 35)]) == ["N31E034"], "  and says so")
 
         # revisions: a forced rebuild with the same heights keeps the tile's revision, one with different
         # heights (a source's file added or removed) raises it, and with it the version of horizons reaching it

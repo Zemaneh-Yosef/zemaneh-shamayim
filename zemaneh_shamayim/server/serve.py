@@ -616,6 +616,20 @@ def keep_answer(horizons: "Horizons", key: tuple, out: bytes) -> None:
             held -= len(horizons.extra_cache.popitem(last=False)[1])
 
 
+def layer_tiles(p: dict):
+    """The 1x1 degree tiles (lat_i, lon_i) within reach of a horizon with these params."""
+    s, w, n, e = p["bbox"] or (p["lat"], p["lon"], p["lat"], p["lon"])
+    km = p["max_km"] + (0.0 if p["bbox"] else p["radius_km"])
+    dlat = km / 111.19
+    dlon = km / (111.19 * max(0.05, math.cos(math.radians((s + n) / 2))))
+    return dem_layers.tiles_in(s - dlat, w - dlon, n + dlat, e + dlon)
+
+
+def horizon_key_params(params: dict) -> dict:
+    """The boundary fingerprint already covers the rings. Keep them out of repeated key serialization."""
+    return {k: v for k, v in params.items() if k != "polygons"}
+
+
 class Horizons:
     """Terrain horizons, computed on demand and cached as gzip JSON files.
 
@@ -708,7 +722,8 @@ class Horizons:
 
         bbox = None
         if "bbox" in q:
-            bbox = [round(float(v), 5) for v in q["bbox"][0].split(",")]
+            bbox = (q.area["bbox"] if isinstance(q, AreaQuery) else
+                    [round(float(v), 5) for v in q["bbox"][0].split(",")])
             if len(bbox) != 4 or not (bbox[0] < bbox[2] and bbox[1] < bbox[3]):
                 raise ValueError("bbox must be south,west,north,east")
             ky = 111.19                                  # km per degree
@@ -730,6 +745,11 @@ class Horizons:
              "height": None if get("height", None) is None else round(get("height", None), 1),
              "min_km": round(min(max(get("min_km", float(t["min_km"])), 0.03), 20.0), 3),
              "max_km": float(t["max_km"])}
+        if isinstance(q, AreaQuery):
+            p["area_id"] = q.area["id"]
+            p["polygons"] = q.area["polygons"]
+            geometry = json.dumps([q.area["id"], bbox, p["polygons"]], separators=(",", ":"))
+            p["boundary"] = hashlib.sha256(geometry.encode()).hexdigest()
         if p["radius_km"] > 0 or bbox:
             p["height"] = None                 # each vantage point stands on its own ground
         else:
@@ -860,12 +880,8 @@ class Horizons:
         --force, e.g. after adding a region's FABDEM files), so such a rebuild renews those horizons only."""
         if not self.dem:
             return None
-        s, w, n, e = p["bbox"] or (p["lat"], p["lon"], p["lat"], p["lon"])
-        km = p["max_km"] + (0.0 if p["bbox"] else p["radius_km"])
-        dlat = km / 111.19
-        dlon = km / (111.19 * max(0.05, math.cos(math.radians((s + n) / 2))))
-        revs = {f"{i},{j}": r for i, j in dem_layers.tiles_in(s - dlat, w - dlon, n + dlat, e + dlon)
-                if (r := dem_layers.tile_rev(self.layers_out, i, j))}
+        revs = {f"{i},{j}": r for i, j in layer_tiles(p)
+                if (r := dem_layers.horizon_revision(self.layers_out, i, j))}
         if not revs:
             return self.dem
         return f"{self.dem}.{hashlib.sha1(json.dumps(revs, sort_keys=True).encode()).hexdigest()[:8]}"
@@ -877,6 +893,7 @@ class Horizons:
         p = self.params(q, max_bbox_km)
         return {"fine": self.fine_version_soon(p), "layers": self.layers_version(p), "algo": terrain.ALGO_VERSION,
                 "base": terrain_base.signature(self.base),
+                **({"boundary": p["boundary"]} if "boundary" in p else {}),
                 **({"datum": "EGM2008"} if self.dem else {}),      # the merged tiles' vertical datum
                 **({"sea": self.sea} if self.sea else {})}         # heights count from this measured sea level
 
@@ -1152,7 +1169,9 @@ class Horizons:
         # recomputes (neither changes the key while unset / at version 1, so old caches stay valid); the fine
         # terrain only where it has data
         layers_v = self.layers_version(p)
-        key_src = {**p, "dem": layers_v} if layers_v else dict(p)
+        key_src = horizon_key_params(p)
+        if layers_v:
+            key_src["dem"] = layers_v
         if fine_v:
             key_src["fine"] = self.fine
         if terrain.ALGO_VERSION != 1:
@@ -1173,7 +1192,7 @@ class Horizons:
             f, _, _, partial = self._prepare(p)
             if f.exists() and not partial:
                 return f.read_bytes(), False
-        jkey = hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:20]
+        jkey = hashlib.sha1(json.dumps(horizon_key_params(p), sort_keys=True).encode()).hexdigest()[:20]
         now = time.monotonic()
         with self.jobs_lock:
             job = self.jobs.get(jkey)
@@ -1245,26 +1264,30 @@ class Horizons:
         f, layers_v, fine_v, partial = self._prepare(p)
         if f.exists() and not partial:
             return f.read_bytes(), False, None
-        body = self._build(p, f, layers_v, fine_v, partial, job)
+        body, partial = self._build(p, f, layers_v, fine_v, partial, job)
         if job["search_from"] is None:
             return body, partial, None
         # the search's own time: from its start (after any wait for a slot), less the terrain fetched and
         # built during it
         return body, partial, time.monotonic() - job["search_from"] - (job["terrain_s"] - job["search_terrain_s"])
 
-    def _build(self, p: dict, f: Path, layers_v, fine_v, partial: bool, job: dict) -> bytes:
+    def _build(self, p: dict, f: Path, layers_v, fine_v, partial: bool, job: dict) -> tuple[bytes, bool]:
+        """(the answer, partial). Partial: terrain it needed couldn't be built, so it is not stored."""
         with self.slots:
             if f.exists() and not partial:
-                return f.read_bytes()
+                return f.read_bytes(), False
             job["search_from"], job["search_terrain_s"] = time.monotonic(), job["terrain_s"]
             if job.get("on_search"):
                 job["on_search"]()
             res = terrain.horizon_set(self.tiles, p["lat"], p["lon"], radius_km=p["radius_km"], bbox=p["bbox"],
-                                      grid_m=p["grid_m"] or 100.0, eye=p["eye"], height=p["height"],
+                                      polygons=p.get("polygons"), grid_m=p["grid_m"] or 100.0,
+                                      eye=p["eye"], height=p["height"],
                                       min_km=p["min_km"], max_km=p["max_km"],
                                       max_candidates=int(self.cfg["max_candidates"]),
                                       moon=p.get("moon", False), moon_percentile=p.get("moon_percentile", 90.0),
                                       base=self.st.base_arg(), threads=job.get("threads", 1))
+            if layers_v and self.tiles.failed_layers(layer_tiles(p)):
+                partial, layers_v = True, f"{layers_v}-partial"
             if layers_v:
                 res["terrain"] = {"layers": layers_v, "sources": self.dem_sources}
             if fine_v:
@@ -1273,15 +1296,18 @@ class Horizons:
             if terrain.ALGO_VERSION != 1:
                 res.setdefault("terrain", {})["algo"] = terrain.ALGO_VERSION
             res.setdefault("terrain", {})["base"] = terrain_base.signature(self.base)
+            if "boundary" in p:
+                res["params"]["areaId"] = p["area_id"]
+                res["terrain"]["boundary"] = p["boundary"]
             if self.sea:
                 res["terrain"]["sea"] = self.sea
             body = gzip.compress(json.dumps(res, separators=(",", ":")).encode(), GZIP_LEVEL)
             if partial:
-                return body                  # a chunk failed to build: not kept, so the next request retries
+                return body, True            # a tile or chunk failed to build: not kept, so the next request retries
             tmp = f.with_name(f"{f.stem}.{os.getpid()}.tmp")   # one per process: workers may race
             tmp.write_bytes(body)
             tmp.replace(f)
-            return body
+            return body, False
 
 
 class BuildPool:
@@ -1532,6 +1558,15 @@ def find_area(index: areas.AreaIndex, cfg: dict, lat: float, lon: float, rule: s
     return index.find(lat, lon, rule, float(cfg.get("areas", {}).get("city_radius_km", areas.CITY_RADIUS_KM)))
 
 
+class AreaQuery(dict):
+    """Only an index lookup can supply observer polygons, never an HTTP parameter."""
+
+    def __init__(self, area, query):
+        super().__init__((k, query[k]) for k in ("grid_m", "eye", "min_km", "moon", *horizon_pack.QUERY) if k in query)
+        self["bbox"] = [",".join(map(str, area["bbox"]))]
+        self.area = area
+
+
 def resolve_area(index: areas.AreaIndex, cfg: dict, q: dict):
     """For area=auto / city / finest: (query to run, extra fields for the response, bbox cap). With outline=1
     the area keeps its polygons; the query run (and so the horizon's cache key) is the same either way, and
@@ -1548,8 +1583,7 @@ def resolve_area(index: areas.AreaIndex, cfg: dict, q: dict):
         return rest, {"area": None, "areaNote": f"{a['name']} is {a['radiusKm']:g} km from centre to corner, "
                                                 f"over terrain.max_area_radius_km ({cap:g}); used the request "
                                                 f"as given"}, None
-    run = {k: v for k, v in q.items() if k in ("grid_m", "eye", "min_km", "moon", *horizon_pack.QUERY)}
-    run["bbox"] = [",".join(f"{v:.5f}" for v in a["bbox"])]
+    run = AreaQuery(a, q)
     return run, {"area": areas.public(a, want_outline(q))}, cap
 
 

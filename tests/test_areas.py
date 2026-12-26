@@ -173,29 +173,29 @@ def make_fixtures(cache: Path, la_src: Path | None):
                 [sq(31.00, 35.14, 31.01, 35.15)]),
         # Beit El, where chaiTable's point is wrong (inside Safed)
         sa(3574, "BET EL", 1, None, None, sq(31.93, 35.21, 31.95, 35.23))]}
-    (cache / "cbs-statistical-areas-2022-all-0.geojson").write_text(json.dumps(cbs))
+    (cache / "cbs-statistical-areas-2022-all-full-0.geojson").write_text(json.dumps(cbs))
     # a geoBoundaries-style country file
     gbf = {"type": "FeatureCollection", "features": [
         feature({"shapeID": "FRA-1", "shapeName": "Paris 4e Arrondissement"}, [sq(48.85, 2.35, 48.86, 2.37)]),
         feature({"shapeID": "FRA-2", "shapeName": "Nantes"}, [sq(47.18, -1.64, 47.29, -1.47)]),
-        # a sliver 1 m wide: collapses when simplified to 25 m, must be dropped (not crash the build)
+        # a sliver 1 m wide, retained with source precision
         feature({"shapeID": "FRA-3", "shapeName": "Sliver"},
                 [[(2.350, 48.860), (2.355, 48.860), (2.360, 48.860), (2.360, 48.86001),
                   (2.355, 48.86001), (2.350, 48.86001), (2.350, 48.860)]])]}
-    (cache / "gb-FRA-ADM5.geojson").write_text(json.dumps(gbf))
+    (cache / "gb-FRA-ADM5-full.geojson").write_text(json.dumps(gbf))
     # a country without a plan of its own, by geoBoundaries' metadata alone: its finest level is named like
     # a unit inside municipalities, so the level above it is the municipal one and the finest its neighbourhoods.
     # A big city (~21 km centre to corner) in two sub-municipalities, and a small one (~4 km) in one
-    (cache / "gb-KOR-ADM2.geojson").write_text(json.dumps(fc(
+    (cache / "gb-KOR-ADM2-full.geojson").write_text(json.dumps(fc(
         feature({"shapeID": "KOR-B", "shapeName": "Bigcity"}, [sq(37.40, 126.80, 37.70, 127.20)]),
         feature({"shapeID": "KOR-S", "shapeName": "Smallcity"}, [sq(37.00, 127.00, 37.05, 127.06)]))))
-    (cache / "gb-KOR-ADM3.geojson").write_text(json.dumps(fc(
+    (cache / "gb-KOR-ADM3-full.geojson").write_text(json.dumps(fc(
         feature({"shapeID": "KOR-B1", "shapeName": "Bigcity West"}, [sq(37.40, 126.80, 37.70, 127.00)]),
         feature({"shapeID": "KOR-B2", "shapeName": "Bigcity East"}, [sq(37.40, 127.00, 37.70, 127.20)]),
         feature({"shapeID": "KOR-S1", "shapeName": "Smallcity Dong"}, [sq(37.00, 127.00, 37.05, 127.06)]))))
     rec = lambda iso, adm, canon: {"boundaryISO": iso, "boundaryType": f"ADM{adm}", "boundaryCanonical": canon,
                                    "boundarySource": f"{iso} statistics office", "boundaryLicense": "CC BY 4.0",
-                                   "simplifiedGeometryGeoJSON": f"https://example.invalid/{iso}{adm}.geojson"}
+                                   "gjDownloadURL": f"https://example.invalid/{iso}{adm}.geojson"}
     (cache / "gb-meta.json").write_text(json.dumps(
         [rec("FRA", a, c) for a, c in ((0, "Country"), (4, "Unknown"), (5, "Arrondissement municipal, Commune"))]
         + [rec("KOR", a, c) for a, c in ((0, "Republic of Korea"), (1, "Province"),
@@ -205,14 +205,14 @@ def make_fixtures(cache: Path, la_src: Path | None):
     # the big US cities' layers, each in its own field names (away from the test places)
     far = lambda k: [sq(30.0 + k, -100.0, 30.01 + k, -99.99)]
     us = {"us-chi.geojson": {"area_numbe": "50", "community": "WEST RIDGE"},
-          "us-hou-0.geojson": {"OBJECTID": 7, "Name": "MEYERLAND AREA"},
-          "us-dal-0.geojson": {"OBJECTID": 3, "DISTRICT": "13"},
-          "us-phx-0.geojson": {"OBJECTID": 1, "ANID": 9, "NAME": "NORTH MOUNTAIN"},
-          "us-sd-0.geojson": {"objectid": 2, "cpcode": 40, "cpname": "TORREY PINES"},
+          "us-hou-full-0.geojson": {"OBJECTID": 7, "Name": "MEYERLAND AREA"},
+          "us-dal-full-0.geojson": {"OBJECTID": 3, "DISTRICT": "13"},
+          "us-phx-full-0.geojson": {"OBJECTID": 1, "ANID": 9, "NAME": "NORTH MOUNTAIN"},
+          "us-sd-full-0.geojson": {"objectid": 2, "cpcode": 40, "cpname": "TORREY PINES"},
           "us-aus.geojson": {"objectid": "1", "gis_id": "19.0", "planning_area_name": "HANCOCK"},
-          "us-sea-0.geojson": {"OBJECTID": 5, "S_HOOD": "Seward Park", "L_HOOD": "Rainier Valley",
+          "us-sea-full-0.geojson": {"OBJECTID": 5, "S_HOOD": "Seward Park", "L_HOOD": "Rainier Valley",
                                "S_HOOD_ALT_NAMES": ""},
-          "us-bal-0.geojson": {"OBJECTID": 60, "Name": "Cheswolde"}}
+          "us-bal-full-0.geojson": {"OBJECTID": 60, "Name": "Cheswolde"}}
     for k, (fname, props) in enumerate(us.items()):
         (cache / fname).write_text(json.dumps(fc(feature(props, far(k)))))
 
@@ -261,12 +261,12 @@ def make_canada_fixtures(cache: Path):
     (cache / "ca-mtl.geojson").write_text(json.dumps(fc(
         feature({"CODEID": 6, "NOM": "Outremont", "TYPE": "Arrondissement"}, [sq(45.51, -73.62, 45.53, -73.59)]),
         feature({"CODEID": 52, "NOM": "Côte-Saint-Luc", "TYPE": "Ville liée"}, [sq(45.46, -73.68, 45.47, -73.66)]))))
-    (cache / "ca-hfx-0.geojson").write_text(json.dumps(fc(
+    (cache / "ca-hfx-full-0.geojson").write_text(json.dumps(fc(
         feature({"OBJECTID": 1, "GSA_KEY": 101, "GSA_NAME": "HALIFAX"}, [sq(44.39, -64.01, 45.21, -63.58)]),
         feature({"OBJECTID": 2, "GSA_KEY": 102, "GSA_NAME": "DARTMOUTH"}, [sq(44.39, -63.58, 45.21, -62.49)]))))
     far = lambda k: [sq(60.0 + k, -100.0, 60.01 + k, -99.99)]      # nowhere near the places
-    (cache / "ca-ott-0.geojson").write_text(json.dumps(fc(feature({"ONS_ID": 3001, "ONS_Name": "Glebe"}, far(0)))))
-    (cache / "ca-ham-0.geojson").write_text(json.dumps(fc(feature(
+    (cache / "ca-ott-full-0.geojson").write_text(json.dumps(fc(feature({"ONS_ID": 3001, "ONS_Name": "Glebe"}, far(0)))))
+    (cache / "ca-ham-full-0.geojson").write_text(json.dumps(fc(feature(
         {"PLANNING_UNIT": 7, "NEIGHBOURHOOD": "WESTDALE NORTH", "COMMUNITY": "HAMILTON"}, far(1)))))
     (cache / "ca-cgy.geojson").write_text(json.dumps(fc(feature({"comm_code": "BRI", "name": "BRIDLEWOOD"}, far(2)))))
     (cache / "ca-edm.geojson").write_text(json.dumps(fc(feature(
@@ -319,9 +319,9 @@ def check_build(tmp: Path, la: Path | None) -> Path:
     assert {"osm:r1", "osm:w5", "osm:r6", "osm:r7"} <= ids and not {"osm:r2", "osm:w3", "osm:r4"} & ids, ids
     q11 = by_id["cbs-subq:3000-11"]
     assert len(q11["polygons"]) == 2 and q11["name"] == "Jerusalem, sub-quarter 11", q11
-    # France: geoBoundaries with the kind chosen by hand and the source from the metadata; slivers dropped
-    assert {"gb-FRA5:FRA-1", "gb-FRA5:FRA-2"} <= ids and "gb-FRA5:FRA-3" not in ids, ids
-    assert "dropped Sliver" in report, "slivers are dropped and reported"
+    # France: geoBoundaries with the kind chosen by hand and the source from the metadata; slivers preserved by default
+    assert {"gb-FRA5:FRA-1", "gb-FRA5:FRA-2"} <= ids and "gb-FRA5:FRA-3" in ids, ids
+    assert "dropped Sliver" not in report
     assert by_id["gb-FRA5:FRA-2"]["kind"] == "commune", by_id["gb-FRA5:FRA-2"]
     assert by_id["gb-FRA5:FRA-2"]["source"] == "FRA statistics office (via geoBoundaries; CC BY 4.0)"
     # Korea, by the rule: the municipal level and its sub-municipalities as neighbourhoods
@@ -333,9 +333,9 @@ def check_build(tmp: Path, la: Path | None) -> Path:
                                        2: {"boundaryCanonical": "Municipalities"}}) == (2, None)
     assert build_areas.default_levels({0: {"boundaryCanonical": "Gibraltar"}}) == (0, None)
     # geoBoundaries files are read a feature at a time: the same features, whatever the chunks they are read in
-    whole = json.loads((cache / "gb-KOR-ADM3.geojson").read_text())["features"]
+    whole = json.loads((cache / "gb-KOR-ADM3-full.geojson").read_text())["features"]
     for chunk in (5, 16, 97, 1 << 20):
-        assert list(build_areas.iter_geojson_features(cache / "gb-KOR-ADM3.geojson", chunk)) == whole, chunk
+        assert list(build_areas.iter_geojson_features(cache / "gb-KOR-ADM3-full.geojson", chunk)) == whole, chunk
     (tmp / "cut.geojson").write_text(json.dumps(fc(*whole))[:-40])
     try:
         list(build_areas.iter_geojson_features(tmp / "cut.geojson", 16))
@@ -358,7 +358,7 @@ def check_build(tmp: Path, la: Path | None) -> Path:
     s_, w, n, e = by_id["statcan-csd:3519028"]["bbox"]                   # reprojected back to lon/lat
     assert abs(s_ - 43.75) < 1e-4 and abs(w + 79.60) < 1e-3 and abs(n - 43.90) < 1e-4 and abs(e + 79.40) < 1e-3, (s_, w, n, e)
     assert "FAILED" not in report, report
-    feats = json.loads((tmp / "cache" / "ca-ham-0.geojson").read_text())["features"]
+    feats = json.loads((tmp / "cache" / "ca-ham-full-0.geojson").read_text())["features"]
     ham = build_areas.city_units(feats, next(s for s in build_areas.COUNTRY_PLANS["CAN"] if s.get("key") == "ca-ham"))
     assert [u.name for u in ham] == ["Westdale North, Hamilton"], [u.name for u in ham]
     try:
@@ -368,7 +368,7 @@ def check_build(tmp: Path, la: Path | None) -> Path:
         assert "PLANNING_UNIT" in str(e), e
     us_names = {}
     for spec in build_areas.US_CITIES:
-        f = json.loads((cache / (spec["key"] + ("-0.geojson" if "arcgis" in spec else ".geojson"))).read_text())
+        f = json.loads((cache / (spec["key"] + ("-full-0.geojson" if "arcgis" in spec else ".geojson"))).read_text())
         us_names.update({u.id: u.name for u in build_areas.city_units(f["features"], spec)})
     assert us_names == {"us-chi:50": "West Ridge, Chicago", "us-hou:7": "Meyerland Area, Houston",
                         "us-dal:13": "Council District 13, Dallas", "us-phx:9": "North Mountain, Phoenix",
@@ -386,7 +386,7 @@ def check_build(tmp: Path, la: Path | None) -> Path:
     assert build_areas.main(base + ["--only", "FRA", "--sources", str(tmp / "bad.json")]) == 1
     assert set(rows(out)) == ids, "FRA's areas kept when its source failed"
     rep = (tmp / "data" / "areas_report.txt").read_text(encoding="utf-8")
-    assert "FRA: FAILED" in rep and "kept the 2 areas it had" in rep, rep
+    assert "FRA: FAILED" in rep and "kept the 3 areas it had" in rep, rep
     only = tmp / "data" / "only-canada.sqlite"
     assert build_areas.main(base + ["--only", "CAN", "--replace", "--out", str(only)]) == 0
     canada = set(rows(only))
@@ -530,8 +530,8 @@ def check_server(tmp: Path, path: Path):
     calls = []
 
     def fake_horizon_set(tiles, lat, lon, **kw):
-        calls.append((lat, lon, kw.get("bbox"), kw.get("radius_km")))
-        return {"mode": "vantage" if kw.get("bbox") or kw.get("radius_km") else "point", "points": []}
+        calls.append((lat, lon, kw.get("bbox"), kw.get("radius_km"), kw.get("polygons")))
+        return {"mode": "vantage" if kw.get("bbox") or kw.get("radius_km") else "point", "points": [], "params": {}}
 
     terrain.horizon_set = fake_horizon_set
     serve.Handler.store = serve.Store(cfg)
@@ -573,6 +573,8 @@ def check_server(tmp: Path, path: Path):
     # outline=1: the same area (and the same cached computation) with its polygons as stored, so a client can
     # test later fixes against the real boundary; without it the answer is as before, polygons and all absent
     nta = stored["nyc-nta:QN0801"]
+    assert h1["params"]["areaId"] == nta["id"]
+    assert calls[0][-1] == nta["polygons"]
     h1o = get("/v1/horizon?lat=40.72&lon=-73.85&area=finest&outline=1")
     assert len(calls) == 2, calls
     assert h1o["area"] == nta and h1o["area"]["polygons"] == nta["polygons"], h1o["area"]
@@ -586,6 +588,15 @@ def check_server(tmp: Path, path: Path):
     assert get("/v1/area?lat=40.72&lon=-73.85&area=finest&outline=1")["area"] == nta
     tv = get("/v1/terrain-version?lat=40.72&lon=-73.85&area=finest")
     assert "area" not in tv, tv
+    assert tv["boundary"] == h1["terrain"]["boundary"]
+    # Same identifier and outer bounds, newly excluded interior.
+    hole = build_areas.flat(sq(40.71, -73.88, 40.72, -73.87))
+    changed = {**nta, "polygons": [[nta["polygons"][0][0], hole]]}
+    horizons = serve.Handler.horizons
+    revised = serve.AreaQuery(changed, {})
+    original = serve.AreaQuery(nta, {})
+    assert horizons.terrain_version(revised, 30)["boundary"] != tv["boundary"]
+    assert horizons._prepare(horizons.params(revised, 30))[0] != horizons._prepare(horizons.params(original, 30))[0]
     tvo = get("/v1/terrain-version?lat=40.72&lon=-73.85&area=finest&outline=1")
     assert tvo["area"] == nta and {k: v for k, v in tvo.items() if k != "area"} == tv, tvo
     # without area: the plain answer (this once failed with a 500 for every place)
