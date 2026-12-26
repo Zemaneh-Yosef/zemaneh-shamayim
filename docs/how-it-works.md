@@ -208,7 +208,7 @@ calculator adds Earth curvature and refraction for the day's air.
   of one place for the whole area: a spot 1 km nearer the sunrise sees the Sun 0.009° higher, 2-3 s
   sooner. The refraction coefficients are those the crests are refined for (`K_REFINE`: -0.2 to 0.9, every
   0.1) and the standard 0.13, each with the spot's `alternates`: air that bends light more lifts a far ridge
-  more than a near one, so which spot is lowest depends on the day. The calculator traces every kept spot,
+  more than a near one, so which spot is lowest depends on the day. The calculator traces every spot kept for the event,
   from its own position and height, and takes the earliest sunrise (latest sunset), as ChaiTables takes the
   earliest among its vantage points.
 
@@ -603,6 +603,10 @@ qualify, including separate islands and excluding holes. Membership follows the 
 rule as area lookup. Apply it before choosing each mosaic maximum and checking nearby peaks.
 The grid also supplies the Moon composite, falling back to the sampled peaks if the grid is empty. Outside terrain remains visible along every
 ray. If no dry sample lies inside the outline (a sliver, or an outline off its land), the whole box is searched.
+`borders=0` (to `/v1/horizon` and `/v1/terrain-version`) lifts the rule: spots anywhere in the area's box count, whether
+or not the land belongs to it. The default (`borders=1`) keeps to the outline. The two are stored apart; an answer
+past the borders has `params.borders` false and no `terrain.boundary`. The drawback is that a box is as arbitrary as a
+border: in Denver its spots move sunrise by up to 63 s and sunset by up to 113 s (standard air, every 15th day of 2027).
 Explicit box and radius searches keep their existing semantics. Sampling and azimuth pruning
 still approximate the earliest visible time.
 
@@ -639,6 +643,9 @@ that hardly change from one direction to the next. With `packed=1` it is sent as
 that a caller with its own from `/v1/base` never reads: 0.9 MB both; and with `from` / `to`, only the directions the
 Sun passes on those dates, for a place's first visit: 0.08 and 0.18 MB for ten days. (Steps from the previous value
 pack better than differences from one fixed value or plain heights: 0.88 MB against 1.16 and 1.09 for Brooklyn.)
+With `needed=1` (and `base=0`) each spot's profile comes only for the event it is kept for (`wins`): since algorithm 8
+each event's spots are chosen by themselves, and the checks above were made with each event's spots alone. The site
+asks for it, and traces a whole answer's spots the same way (`event-spots.js`).
 A part gives the whole's times to the last digit because it is cut only at multiples of `block` entries, where the
 website starts tracing a new run of ridges, and carries each whole profile's lowest floor, the surface its rays may
 come down to; without those two, times moved by up to 0.03 s. A caller that doesn't ask gets the answer as before.

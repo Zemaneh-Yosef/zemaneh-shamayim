@@ -3,7 +3,7 @@
 
     GET /v1/path-profiles?lat=40.71&lon=-74.01[&from=2026-10-05][&days=8][&ensemble=1][&typical=1]
     GET /v1/horizon?lat=31.7486&lon=35.2374[&radius_km=0.8 | &bbox=S,W,N,E][&grid_m=100][&eye=1.8][&height=..][&min_km=1][&moon=1]
-    GET /v1/horizon?lat=40.609283058016736&lon=-73.96828881865329&area=auto[&radius_km=..][&outline=1]   (the official area containing the point; area=finest: its finest unit; outline=1 adds its polygons)
+    GET /v1/horizon?lat=40.609283058016736&lon=-73.96828881865329&area=auto[&radius_km=..][&outline=1][&borders=0]   (the official area containing the point; area=finest: its finest unit; outline=1 adds its polygons; borders=0 looks for spots in its whole box, past its borders)
     GET /v1/horizon?<the same query>&packed=1[&base=0][&from=2026-12-24&to=2027-01-04&block=16]   (a third the size; from / to: only the directions the Sun passes on those dates; see horizon_pack.py)
     GET /v1/terrain-version?<the same query as /v1/horizon>   ({"fine": ..., "layers": ..., "algo": ...}: is a stored horizon current?)
     GET /v1/base?lat=40.609283058016736&lon=-73.96828881865329&height=12.5   (base-level candidates for this eye, every 0.5 degrees of azimuth)
@@ -747,9 +747,12 @@ class Horizons:
              "max_km": float(t["max_km"])}
         if isinstance(q, AreaQuery):
             p["area_id"] = q.area["id"]
-            p["polygons"] = q.area["polygons"]
-            geometry = json.dumps([q.area["id"], bbox, p["polygons"]], separators=(",", ":"))
-            p["boundary"] = hashlib.sha256(geometry.encode()).hexdigest()
+            if q.borders:
+                p["polygons"] = q.area["polygons"]
+                geometry = json.dumps([q.area["id"], bbox, p["polygons"]], separators=(",", ":"))
+                p["boundary"] = hashlib.sha256(geometry.encode()).hexdigest()
+            else:
+                p["borders"] = False       # only when lifted, so the default's cache keys stay as they are
         if p["radius_km"] > 0 or bbox:
             p["height"] = None                 # each vantage point stands on its own ground
         else:
@@ -1296,9 +1299,12 @@ class Horizons:
             if terrain.ALGO_VERSION != 1:
                 res.setdefault("terrain", {})["algo"] = terrain.ALGO_VERSION
             res.setdefault("terrain", {})["base"] = terrain_base.signature(self.base)
-            if "boundary" in p:
+            if "area_id" in p:
                 res["params"]["areaId"] = p["area_id"]
+            if "boundary" in p:
                 res["terrain"]["boundary"] = p["boundary"]
+            if "borders" in p:
+                res["params"]["borders"] = p["borders"]
             if self.sea:
                 res["terrain"]["sea"] = self.sea
             body = gzip.compress(json.dumps(res, separators=(",", ":")).encode(), GZIP_LEVEL)
@@ -1559,12 +1565,14 @@ def find_area(index: areas.AreaIndex, cfg: dict, lat: float, lon: float, rule: s
 
 
 class AreaQuery(dict):
-    """Only an index lookup can supply observer polygons, never an HTTP parameter."""
+    """Only an index lookup can supply observer polygons, never an HTTP parameter. borders: whether the spots
+    must lie inside them (the default), or anywhere in the area's box (borders=0)."""
 
     def __init__(self, area, query):
         super().__init__((k, query[k]) for k in ("grid_m", "eye", "min_km", "moon", *horizon_pack.QUERY) if k in query)
         self["bbox"] = [",".join(map(str, area["bbox"]))]
         self.area = area
+        self.borders = want_borders(query)
 
 
 def resolve_area(index: areas.AreaIndex, cfg: dict, q: dict):
@@ -1589,6 +1597,16 @@ def resolve_area(index: areas.AreaIndex, cfg: dict, q: dict):
 
 def want_outline(q: dict) -> bool:
     return q.get("outline", [""])[0] in ("1", "true")
+
+
+def want_borders(q: dict) -> bool:
+    """The borders= parameter: whether an official area's spots must lie inside its outline (the default)."""
+    v = q.get("borders", [""])[0]
+    if v in ("", "1", "true"):
+        return True
+    if v in ("0", "false"):
+        return False
+    raise ValueError("borders must be 0 or 1")
 
 
 def light_pollution_answer(lp: light_pollution.LightPollution, index: areas.AreaIndex, q: dict,

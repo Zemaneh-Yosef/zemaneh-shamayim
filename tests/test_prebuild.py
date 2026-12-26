@@ -73,14 +73,19 @@ def api_part(tmp: Path):
         "a small box": "bbox=31.40,35.60,31.41,35.61&grid_m=500&min_km=0.5",
         "the moon's": "lat=31.45&lon=35.45&moon=1",
         "an official area (as the website asks)": "lat=31.63&lon=35.43&area=auto&grid_m=1500",
+        "the same area past its borders": "lat=31.63&lon=35.43&area=auto&grid_m=1500&borders=0",
     }
     try:
         for name, q in asked.items():
             with urllib.request.urlopen(f"{api}/v1/horizon?{q}", timeout=600) as r:
                 body = json.load(r)
                 if "area=auto" in q:
-                    check(body["points"] and all(areas.area_contains(city, p["lat"], p["lon"])
-                                                 for p in body["points"]), "all observers inside the polygon")
+                    inside = [areas.area_contains(city, p["lat"], p["lon"]) for p in body["points"]]
+                    if "borders=0" in q:
+                        check(body["candidates"] > within, "borders=0: more spots searched than inside the polygon")
+                    else:
+                        within = body["candidates"]
+                        check(inside and all(inside), "all observers inside the polygon")
         hdir = tmp / "data" / "horizons"
         before = {f.name: f.stat().st_mtime_ns for f in hdir.glob("*.json.gz")}
         check(len(before) == len(asked), f"{len(asked)} horizons in the cache")
@@ -94,8 +99,9 @@ def api_part(tmp: Path):
               "with the access log, the area visitors asked for goes first, and nothing is lost")
         check(len(qs) == len(asked), "every one read back (the broken file skipped)")
         aq = [q for q in qs if q.get("area")]
-        check(len(aq) == 1 and aq[0]["area"] == "auto" and aq[0]["grid_m"] == "1500",
-              "the area's horizon asked for as the area, with its own grid")
+        check(len(aq) == 2 and all(q["area"] == "auto" and q["grid_m"] == "1500" for q in aq),
+              "the area's horizons asked for as the area, with their own grid")
+        check(sorted(q.get("borders", "") for q in aq) == ["", "0"], "one of them past its borders")
         failed = prebuild.Warmer(api, 2, 600).all(qs, "again")
         after = {f.name: f.stat().st_mtime_ns for f in hdir.glob("*.json.gz") if f.name != "broken.json.gz"}
         check(failed == 0 and after == before, "asked for again, each is the same cache entry (nothing new computed)")
@@ -164,6 +170,9 @@ def areas_part(cfg, tmp: Path):
     index = areas.AreaIndex(tmp / "areas.sqlite")
     query = prebuild.requery(prebuild.stored_params(village), cfg, index)
     check(query and query.get("area") == "auto" and "bbox" not in query, "replay small village as an area")
+    check("borders" not in query, "within its borders")
+    query = prebuild.requery(prebuild.stored_params({**village, "borders": False}), cfg, index)
+    check(query and query.get("area") == "auto" and query.get("borders") == "0", "replay it past its borders")
     village.pop("areaId")
     check("bbox" in prebuild.requery(prebuild.stored_params(village), cfg, index), "keep explicit box searches")
     qs = prebuild.region_area_queries({**cfg, "data_dir": str(tmp)}, [29.4, 34.2, 33.4, 35.95])

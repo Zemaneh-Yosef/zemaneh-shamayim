@@ -115,6 +115,8 @@ def stored_params(stored: dict) -> dict:
          "height": stored.get("heightM"), "min_km": stored["minKm"]}
     if "areaId" in stored:
         p["area_id"] = stored["areaId"]
+    if stored.get("borders") is False:
+        p["borders"] = False
     if stored.get("moon"):
         p["moon"] = True
     return p
@@ -138,6 +140,8 @@ def query_from_params(p: dict) -> dict[str, str]:
     q["min_km"] = f"{p['min_km']:g}"
     if p.get("moon"):
         q["moon"] = "1"
+    if p.get("borders") is False:
+        q["borders"] = "0"
     return q
 
 
@@ -178,7 +182,7 @@ def requery(p: dict, cfg: dict, index) -> dict[str, str] | None:
     aq = index is not None and area_query_for_box(index, cfg, p["bbox"], p.get("area_id"))
     if not aq:
         return None
-    return {**aq, **{k: q[k] for k in ("grid_m", "eye", "min_km", "moon") if k in q}}
+    return {**aq, **{k: q[k] for k in ("grid_m", "eye", "min_km", "moon", "borders") if k in q}}
 
 
 # A horizon request in a web server's access log (nginx's "combined" format): the client's address, the query.

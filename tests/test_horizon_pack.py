@@ -116,6 +116,34 @@ for ev in hp.EVENTS:
     check(ok, f"{ev}: whole blocks of the profile")
     check(low, f"{ev}: the whole profile's lowest floor and land")
 
+# needed=1: a spot's profile only for the event it is kept for
+split = json.loads(json.dumps(horizon))
+split["terrain"]["algo"] = 8
+for i, p in enumerate(split["points"]):
+    p["wins"] = [{"sunrise": [[60.0, 90.0]]}, {"sunset": [[240.0, 270.0]]}, {"sunrise": [[60.0, 90.0]], "sunset": [[240.0, 270.0]]}][i % 3]
+lean = json.loads(json.dumps(split))
+for p in lean["points"]:
+    for ev in hp.EVENTS:
+        for e in p[ev]:
+            e.pop("baseCandidates", None)
+        if ev not in p["wins"]:
+            p[ev] = []
+few = hp.pack(split, hp.Ask(base=False, needed=True), "abc")
+check(few["needed"] is True and unpack(few) == {**lean, "needed": True}, "needed=1: each spot's profile for its own event alone")
+check(few["hasBase"] and few["id"] == "abc", "and still the whole's id, and whether it has base candidates")
+partly = hp.pack(split, hp.Ask(False, first, last, 16, True), "abc")
+check(partly["window"] == part["window"] and "sunset" not in partly["points"][0]["lowest"]
+      and "sunrise" in partly["points"][0]["lowest"], "with from / to: no lowest for a profile left out")
+whole_too = hp.pack(split, hp.Ask(needed=True), "abc")
+check("needed" not in whole_too and unpack(whole_too) == split, "with base candidates (the nearest spot's are read): both sides")
+older = hp.pack(horizon, hp.Ask(base=False, needed=True), "abc")
+check("needed" not in older and unpack(older) == bare, "a shortlist from before algorithm 8: both sides")
+unwon = json.loads(json.dumps(split))
+for p in unwon["points"]:
+    p["wins"].pop("sunset", None)
+kept = unpack(hp.pack(unwon, hp.Ask(base=False, needed=True), "abc"))["points"]
+check(all(p["sunset"] for p in kept) and not kept[1]["sunrise"], "an event no spot is kept for: every spot's")
+
 # the directions against the Sun's own path, worked out independently (terrain._rise_path)
 from zemaneh_shamayim.terrain import terrain  # noqa: E402
 for lat in (0.0, 31.8, 40.6, -33.9, 58.0):
@@ -144,7 +172,8 @@ check(raises(hp.NotExact, lambda: hp.pack(new, hp.Ask(), "")), "a field the form
 q = lambda **kw: {k: [v] for k, v in kw.items()}  # noqa: E731
 check(hp.Ask.of(q(lat="1")) is None and hp.Ask.of(q(packed="1")) == hp.Ask(), "packed=1 asks for it; nothing else does")
 check(hp.Ask.of({"packed": ["1"], "base": ["0"], "from": ["2026-12-24"], "to": ["2027-01-04"], "block": ["16"]})
-      == hp.Ask(False, first, last, 16), "every option read")
+      == hp.Ask(False, first, last, 16)
+      and hp.Ask.of({"packed": ["1"], "needed": ["1"]}) == hp.Ask(needed=True), "every option read")
 for bad in ({"from": ["2026-12-24"]}, {"from": ["2027-01-04"], "to": ["2026-12-24"]}, {"from": ["2026-01-01"], "to": ["2027-01-01"]},
             {"block": ["0"]}, {"from": ["x"], "to": ["y"]}):
     check(raises(ValueError, lambda: hp.Ask.of({"packed": ["1"], **bad})), f"refused: {bad}")

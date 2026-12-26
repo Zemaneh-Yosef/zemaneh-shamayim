@@ -14,6 +14,10 @@ difference from the one before it in its profile, which gzip packs far better: e
 
 base=0      without baseCandidates (nearly half of the rest), for a caller that has its own from /v1/base; hasBase
             still tells whether the horizon carries any.
+needed=1    with base=0: a spot's profile only for the event it is kept for (its "wins"), the other empty (count 0); the
+            answer then says "needed": true. The spots are chosen for each event by itself since algorithm 8
+            (terrain.lowest_spots), and an older shortlist is sent whole, as is an event no spot is kept for.
+            With base candidates both are sent: they are read from the nearest spot, whatever it is kept for.
 from, to    only the directions the Sun passes on those dates (YYYY-MM-DD, at most MAX_DAYS apart), for a place's
             first visit; the answer's "window" repeats the dates. Then
 block       cuts a profile only at multiples of this many entries: the site traces its ridges in groups that long,
@@ -34,7 +38,9 @@ from zemaneh_shamayim.terrain.terrain import K_SELECT, R_EARTH, SUN_CLEAR_DEG
 
 EVENTS = ("sunrise", "sunset")
 # the query fields read here; nothing the horizon is computed (or stored) by
-QUERY = ("packed", "base", "from", "to", "block")
+QUERY = ("packed", "base", "from", "to", "block", "needed")
+# terrain.ALGO_VERSION since which each event's spots stand by themselves
+SPLIT_ALGO = 8
 PAIRS = ("alternates", "baseCandidates")
 # decimals the terrain code rounds each value to (terrain.py's entries); a value with more is refused (NotExact)
 AZIMUTH, KM, METRES = 100, 1000, 10
@@ -56,6 +62,7 @@ class Ask:
     first: dt.date | None = None
     last: dt.date | None = None
     block: int = 1
+    needed: bool = False
 
     @staticmethod
     def of(q: dict) -> "Ask | None":
@@ -72,7 +79,7 @@ class Ask:
         block = int(get("block") or 1)
         if not 1 <= block <= MAX_BLOCK:
             raise ValueError(f"block must be 1 to {MAX_BLOCK}")
-        return Ask(get("base") not in ("0", "false"), first, last, block)
+        return Ask(get("base") not in ("0", "false"), first, last, block, get("needed") in ("1", "true"))
 
 
 def _declination(day: dt.date) -> float:
@@ -135,6 +142,13 @@ def _steps(values: list[int], out: list[int]) -> None:
         last = v
 
 
+def split_events(horizon: dict) -> tuple[str, ...]:
+    """The events whose spots are marked, so that the others' profiles can be left out."""
+    if not horizon.get("fullHorizons") or (horizon.get("terrain") or {}).get("algo", 1) < SPLIT_ALGO:
+        return ()
+    return tuple(e for e in EVENTS if any((p.get("wins") or {}).get(e) for p in horizon["points"]))
+
+
 def pack(horizon: dict, ask: Ask, whole_id: str) -> dict:
     """The horizon (the answer's JSON, parsed) as described above. whole_id: names its contents."""
     points = horizon["points"]
@@ -143,6 +157,7 @@ def pack(horizon: dict, ask: Ask, whole_id: str) -> dict:
     columns: dict[str, list[int]] = {"count": []}
     head = [{k: v for k, v in p.items() if k not in EVENTS} for p in points]
     has_base = False
+    split = split_events(horizon) if ask.needed and not ask.base else ()
     for event in EVENTS:
         def col(name, event=event):
             return columns.setdefault(f"{event}.{name}", [])
@@ -151,8 +166,9 @@ def pack(horizon: dict, ask: Ask, whole_id: str) -> dict:
                 raise NotExact(f"a point with no {event}")
             whole = p[event]
             has_base = has_base or any(e.get("baseCandidates") for e in whole)
-            entries = _cut(whole, *spans[event], ask.block) if spans else whole
-            if len(entries) < len(whole):
+            left_out = event in split and not (p.get("wins") or {}).get(event)
+            entries = [] if left_out else _cut(whole, *spans[event], ask.block) if spans else whole
+            if 0 < len(entries) < len(whole):
                 floors = [e.get("floorM") for e in whole]
                 meta.setdefault("lowest", {})[event] = [None if None in floors else min(floors),
                                                         min(e["heightM"] for e in whole)]
@@ -174,6 +190,8 @@ def pack(horizon: dict, ask: Ask, whole_id: str) -> dict:
                         _steps(_whole([x[1] for x in pairs], METRES), metres)
     out = {k: v for k, v in horizon.items() if k != "points"}
     out.update(packed=1, id=whole_id, hasBase=has_base, points=head, columns=columns)
+    if split:
+        out["needed"] = True
     if spans:
         out["window"] = {"from": ask.first.isoformat(), "to": ask.last.isoformat()}
     return out

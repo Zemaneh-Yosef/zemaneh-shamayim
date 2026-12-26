@@ -597,6 +597,18 @@ def check_server(tmp: Path, path: Path):
     original = serve.AreaQuery(nta, {})
     assert horizons.terrain_version(revised, 30)["boundary"] != tv["boundary"]
     assert horizons._prepare(horizons.params(revised, 30))[0] != horizons._prepare(horizons.params(original, 30))[0]
+    # borders=0: the same area's whole box, its own computation, with no boundary to go out of date
+    before = len(calls)
+    hb0 = get("/v1/horizon?lat=40.72&lon=-73.85&area=finest&borders=0")
+    assert len(calls) == before + 1 and calls[-1][2] == nta["bbox"] and calls[-1][-1] is None, calls[-1]
+    assert hb0["area"] == h1["area"] and "boundary" not in hb0["terrain"], hb0
+    assert hb0["params"]["areaId"] == nta["id"] and hb0["params"]["borders"] is False, hb0["params"]
+    assert "borders" not in h1["params"]
+    assert "boundary" not in get("/v1/terrain-version?lat=40.72&lon=-73.85&area=finest&borders=0")
+    # borders=1 is the default: the same stored answer
+    assert get("/v1/horizon?lat=40.72&lon=-73.85&area=finest&borders=1") == h1 and len(calls) == before + 1
+    for path in ("horizon", "terrain-version"):
+        assert status(f"/v1/{path}?lat=40.72&lon=-73.85&area=finest&borders=maybe") == 400
     tvo = get("/v1/terrain-version?lat=40.72&lon=-73.85&area=finest&outline=1")
     assert tvo["area"] == nta and {k: v for k, v in tvo.items() if k != "area"} == tv, tvo
     # without area: the plain answer (this once failed with a 500 for every place)

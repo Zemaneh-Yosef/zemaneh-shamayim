@@ -1012,8 +1012,8 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     for side in ranges:
         for p, azs in lowest_spots(full, side).items():
             wins.setdefault(p, {})[side] = _ranges(azs, 0.1)
-    # each kept spot with both sides whole: one lowest only at sunset can still see the Sun rise first (by its
-    # own height's refraction, or along the Sun's slanted path), and did in the checks
+    # each kept spot with both sides whole: apps from before the split by event (horizon_pack.py's needed=1) trace
+    # them all. Before algorithm 8 one lowest only at sunset could still see the Sun rise first
     points = []
     for p in (range(len(full)) if all_spots else wins):
         hz = full[p]
