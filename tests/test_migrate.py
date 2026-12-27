@@ -10,6 +10,7 @@ linked, a run finds nothing left to do, and --dry-run builds nothing.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import gzip
 import json
 import math
@@ -49,6 +50,11 @@ def _die_once(item):
         flag.write_text("")
         os._exit(1)
     return None
+
+
+def _die_on_third(item):
+    """As _die_once, on the item numbered 2."""
+    return _die_once(item) if item[1] == 2 else None
 
 
 def _surface_reads(item):
@@ -166,8 +172,25 @@ def main() -> int:
     migrate.log.addHandler(handler)
     with tempfile.TemporaryDirectory() as d:
         got = migrate.run_pool("t", _die_once, [(str(Path(d) / "flag"), i) for i in range(9)], 4, _nothing, None, 0)
-    migrate.log.removeHandler(handler)
     check(got == [] and any("2 at a time" in m for m in lines), f"a killed process: every item still done, 2 at a time after 4 ({lines})")
+
+    # the same while the items are still being handed out: each waits for the one before, so the pool is broken by then
+    class OneByOne(concurrent.futures.ProcessPoolExecutor):
+        def submit(self, fn, /, *args):
+            f = super().submit(fn, *args)
+            concurrent.futures.wait([f])
+            return f
+
+    lines.clear()
+    plain, concurrent.futures.ProcessPoolExecutor = concurrent.futures.ProcessPoolExecutor, OneByOne
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            got = migrate.run_pool("t", _die_on_third, [(str(Path(d) / "flag"), i) for i in range(9)], 4, _nothing, None, 0)
+    finally:
+        concurrent.futures.ProcessPoolExecutor = plain
+        migrate.log.removeHandler(handler)
+    check(got == [] and any("7 items go on, 2 at a time" in m for m in lines),
+          f"killed while items are handed out: the finished ones kept, the rest done ({lines})")
 
     # the surfaces' filters and tiles
     rng = np.random.default_rng(1)

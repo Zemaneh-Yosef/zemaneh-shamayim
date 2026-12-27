@@ -228,9 +228,14 @@ def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, n
                                                       initializer=init, initargs=(config, nice))
         broken = clean = False
         try:
-            futures = {pool.submit(fn, it): it for it in todo}
+            futures = {}
+            try:
+                for it in todo:
+                    futures[pool.submit(fn, it)] = it
+            except concurrent.futures.process.BrokenProcessPool:      # one died while the items were handed out
+                broken = True
             pending = set(futures)
-            while pending and not broken:
+            while pending:                            # once more when broken: what is finished isn't done again
                 done, pending = concurrent.futures.wait(pending, timeout=min(every_s, 5.0),
                                                         return_when=concurrent.futures.FIRST_COMPLETED)
                 for f in done:
@@ -243,6 +248,8 @@ def run_pool(label: str, fn, items: list, jobs: int, init, config: str | None, n
                     if error:
                         failed.append((futures[f], error))
                 progress.step(len(finished), f"; {len(failed)} failed" if failed else "")
+                if broken:
+                    break
             clean = True
         finally:                                          # an interrupt doesn't wait for the builds under way
             pool.shutdown(wait=clean and not broken, cancel_futures=True)
