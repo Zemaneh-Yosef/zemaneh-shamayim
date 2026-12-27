@@ -3,7 +3,7 @@
 
     GET /v1/path-profiles?lat=40.71&lon=-74.01[&from=2026-10-05][&days=8][&ensemble=1][&typical=1]
     GET /v1/horizon?lat=31.7486&lon=35.2374[&radius_km=0.8 | &bbox=S,W,N,E][&grid_m=100][&eye=1.8][&height=..][&min_km=1][&moon=1]
-    GET /v1/horizon?lat=40.609283058016736&lon=-73.96828881865329&area=auto[&radius_km=..][&outline=1][&borders=0]   (the official area containing the point; area=finest: its finest unit; outline=1 adds its polygons; borders=0 looks for spots in its whole box, past its borders)
+    GET /v1/horizon?lat=40.609283058016736&lon=-73.96828881865329&area=auto[&radius_km=..][&outline=1][&borders=0][&stale=1]   (the official area containing the point; area=finest: its finest unit; outline=1 adds its polygons; borders=0 looks for spots in its whole box, past its borders)
     GET /v1/horizon?<the same query>&packed=1[&base=0][&from=2026-12-24&to=2027-01-04&block=16]   (a third the size; from / to: only the directions the Sun passes on those dates; see horizon_pack.py)
     GET /v1/terrain-version?<the same query as /v1/horizon>   ({"fine": ..., "layers": ..., "algo": ...}: is a stored horizon current?)
     GET /v1/base?lat=40.609283058016736&lon=-73.96828881865329&height=12.5   (base-level candidates for this eye, every 0.5 degrees of azimuth)
@@ -630,6 +630,23 @@ def horizon_key_params(params: dict) -> dict:
     return {k: v for k, v in params.items() if k != "polygons"}
 
 
+# The algorithm (terrain.ALGO_VERSION) since which an official area's horizon is stored under its ID and outline, and
+# the oldest one whose horizons may still be sent for a place being computed again (stale=1): 7 was the one before,
+# with the same fields and the same eye height
+AREA_KEY_ALGO = 8
+OLDEST_STAND_IN_ALGO = 7
+
+
+def key_params_of(params: dict, algo: int) -> dict:
+    """horizon_key_params as the server wrote them at `algo`: before AREA_KEY_ALGO an area was only its box."""
+    p = horizon_key_params(params)
+    if algo >= AREA_KEY_ALGO or "area_id" not in p:
+        return p
+    s, w, n, e = box = [round(v, 5) for v in p["bbox"]]
+    p = {k: v for k, v in p.items() if k not in ("area_id", "boundary", "borders")}
+    return {**p, "bbox": box, "lat": round((s + n) / 2, 5), "lon": round((w + e) / 2, 5)}
+
+
 class Horizons:
     """Terrain horizons, computed on demand and cached as gzip JSON files.
 
@@ -769,9 +786,17 @@ class Horizons:
 
     def get_ex(self, q: dict, extra: dict | None = None, max_bbox_km: float | None = None) -> tuple[bytes, bool]:
         """(get()'s answer, partial): partial when a fine-terrain chunk it needed could not be built, so the
-        answer is not kept and the next request (after a while) builds it again: not for caches to keep long."""
+        answer is not kept and the next request (after a while) builds it again: not for caches to keep long. So is
+        an outdated one."""
         ask = horizon_pack.Ask.of(q)
-        body, partial = self.compute_ex(q, max_bbox_km)
+        # stale=1: an earlier algorithm's horizon now, marked "outdated", rather than "computing"
+        old = self.stored(self.params(q, max_bbox_km))[1] if q.get("stale", [""])[0] in ("1", "true") else None
+        try:
+            body, partial = self.compute_ex(q, max_bbox_km, 0.0 if old else None)
+        except (HorizonPending, RuntimeError, OSError):   # not ready, the server busy or its disk full, or it failed
+            if old is None:
+                raise
+            body, partial, extra = old.read_bytes(), True, {**(extra or {}), "outdated": True}
         if ask:
             return self.packed(body, ask, extra or {}), partial
         if extra:
@@ -802,7 +827,7 @@ class Horizons:
     def with_extra(self, body: bytes, extra: dict) -> bytes:
         """The stored answer with `extra`'s fields added (the area), made once per answer and area and kept in
         memory: an area's answer is asked for over and over, and unzipping, parsing and zipping a vantage set
-        (~50-300 KB) each time was most of the cost of serving it. The JSON is spliced rather than parsed (the
+        (up to several MB) each time was most of the cost of serving it. The JSON is spliced rather than parsed (the
         stored answer is an object written with these separators and has none of extra's keys), so the bytes
         are those json.dumps({**res, **extra}) gave; gzip's timestamp is 0, so the same answer is the same bytes."""
         tail = json.dumps(extra, separators=(",", ":"))
@@ -1172,23 +1197,42 @@ class Horizons:
         # recomputes (neither changes the key while unset / at version 1, so old caches stay valid); the fine
         # terrain only where it has data
         layers_v = self.layers_version(p)
-        key_src = horizon_key_params(p)
+        return self._file(p, layers_v, fine_v, terrain.ALGO_VERSION), layers_v, fine_v, partial
+
+    def _file(self, p: dict, layers_v: str | None, fine_v: str | None, algo: int) -> Path:
+        """Where the horizon with these params is stored, as computed by the algorithm's version `algo`."""
+        key_src = key_params_of(p, algo)
         if layers_v:
             key_src["dem"] = layers_v
         if fine_v:
             key_src["fine"] = self.fine
-        if terrain.ALGO_VERSION != 1:
-            key_src["algo"] = terrain.ALGO_VERSION
+        if algo != 1:
+            key_src["algo"] = algo
         key_src["base"] = terrain_base.signature(self.base)
         if self.sea:
             key_src["sea"] = self.sea
         key = hashlib.sha1(json.dumps(key_src, sort_keys=True).encode()).hexdigest()[:20]
-        return self.dir / f"{key}.json.gz", layers_v, fine_v, partial
+        return self.dir / f"{key}.json.gz"
+
+    def stored(self, p: dict) -> tuple[Path | None, Path | None]:
+        """(the stored horizon with these params, None when there is none; else the one an earlier algorithm made from
+        the same terrain, if it is still here). Only looks: nothing is built."""
+        if self.fine and self.tiles.fine.missing(*self._reach(p, self.fine["km"])):
+            return None, None                      # never computed with this terrain
+        f, layers_v, fine_v, partial = self._prepare(p)
+        if partial:
+            return None, None
+        if f.exists():
+            return f, None
+        older = (self._file(p, layers_v, fine_v, a)
+                 for a in range(terrain.ALGO_VERSION - 1, OLDEST_STAND_IN_ALGO - 1, -1))
+        return None, next((o for o in older if o.exists()), None)
 
     def compute(self, q: dict, max_bbox_km: float | None = None) -> bytes:
         return self.compute_ex(q, max_bbox_km)[0]
 
-    def compute_ex(self, q: dict, max_bbox_km: float | None = None) -> tuple[bytes, bool]:
+    def compute_ex(self, q: dict, max_bbox_km: float | None = None, wait_s: float | None = None) -> tuple[bytes, bool]:
+        """(the answer, partial); HorizonPending when it isn't ready in wait_s (default terrain.answer_within_s)."""
         p = self.params(q, max_bbox_km)
         # a place seen before (its fine chunks on disk): the stored answer, at once
         if not (self.fine and self.tiles.fine.missing(*self._reach(p, self.fine["km"]))):
@@ -1207,7 +1251,7 @@ class Horizons:
                        "started": now, "terrain_s": 0.0, "search_from": None, "search_terrain_s": 0.0}
                 self.jobs[jkey] = job
                 threading.Thread(target=self._run, args=(jkey, job, p), name=f"horizon-{jkey}", daemon=True).start()
-        if not self._wait(job, self.answer_within_s):
+        if not self._wait(job, self.answer_within_s if wait_s is None else wait_s):
             raise HorizonPending(*self.eta(p, job))
         if job["error"] is not None:
             with self.jobs_lock:
@@ -1569,7 +1613,7 @@ class AreaQuery(dict):
     must lie inside them (the default), or anywhere in the area's box (borders=0)."""
 
     def __init__(self, area, query):
-        super().__init__((k, query[k]) for k in ("grid_m", "eye", "min_km", "moon", *horizon_pack.QUERY) if k in query)
+        super().__init__((k, query[k]) for k in ("grid_m", "eye", "min_km", "moon", "stale", *horizon_pack.QUERY) if k in query)
         self["bbox"] = [",".join(map(str, area["bbox"]))]
         self.area = area
         self.borders = want_borders(query)
@@ -1698,7 +1742,7 @@ class Handler(BaseHTTPRequestHandler):
         """One answer. A cacheable 200 carries an ETag (of etag_of, else of the body, plus the encoding; a str
         etag_of is the hash itself, made before by etag_tag), and a
         request whose If-None-Match names it gets 304 with no body: a browser past its max-age, or the CDN,
-        revalidates a horizon (~50-300 KB) or a tile for the price of its headers. Vary: Accept-Encoding where the
+        revalidates a horizon (up to several MB) or a tile for the price of its headers. Vary: Accept-Encoding where the
         body depends on it."""
         etag = None
         if status == 200 and cache_s:

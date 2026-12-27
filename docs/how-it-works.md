@@ -160,6 +160,13 @@ works for any place between 60°S and 60°N, inside your regions or not.
 | `height` | ground + eye | observer height above sea level (point mode only), e.g. a roof or upper floor |
 | `min_km` | 1 | terrain nearer than this is ignored (the observer's own building / hilltop) |
 | `moon` | – | `1`: also return a `moon` horizon for visible moonrise / moonset (below) |
+| `borders` | 1 | `0`: with `area`, spots anywhere in the area's box count, not only those inside its outline ([Official areas](#official-areas-areaauto)) |
+| `stale` | – | `1`: a place being computed again after a new algorithm gets its older horizon meanwhile, instead of 503 ([below](#caching-slow-first-answers-and-worker-processes)) |
+| `packed` | – | `1`: the same horizon in columns, a third the size (`server/horizon_pack.py`; [Official areas](#official-areas-areaauto) has the sizes). The next four count only with it |
+| `base` | 1 | `0`: without the base level's candidates, for a client that has its own from `/v1/base`; `hasBase` says whether there are any |
+| `needed` | – | `1`, with `base=0`: a spot's profile only for the event it is kept for |
+| `from`, `to` | – | `YYYY-MM-DD`, at most 31 days apart: only the directions the Sun passes on those dates; `window` repeats them |
+| `block` | 1 | with `from` / `to`: profiles are cut only at multiples of this many entries (1 to 1000) |
 
 ### How a horizon is computed
 
@@ -216,9 +223,30 @@ calculator adds Earth curvature and refraction for the day's air.
   America and Israel, every fifth day of a year: in standard air no difference anywhere, and in a week's
   real forecasts (16 of them) at most 0.3 s (Toronto, sunset). Version 7 and before chose by the standard
   coefficient alone and ignored position, and were up to 13.4 s off (Denver, sunrise in standard air).
-  Position alone still left 3.7 s there. A made-up strong inversion at the ground is the case that stays:
-  there the light to spots of different heights bends too differently for any one coefficient, and sunrise
-  was up to 44 s off in Lakewood and 36 s in Miami, with 23 coefficients as with 12. `make_horizon.py
+  Position alone still left 3.7 s there.
+
+  The case that stays is a strong, shallow inversion. The shortlist compares the spots under one coefficient at a
+  time, the same for all of them, but in such air a spot below the inversion's top sees its horizon through far more
+  bending than one above it, so a spot that is lowest under no single coefficient can still see the Sun first. With a
+  made-up one lying at sea level, sunrise was up to 44 s off in Lakewood and 36 s in Miami, with 23 coefficients as
+  with 12. Which spots lie in it depends on where it sits. One January sunrise, with an inversion (made up as well)
+  and version 7's shortlists: how much earlier it made the sunrise, and how much of that was missed when only the
+  spots kept for sunrise were traced, in seconds:
+
+  | the inversion lies at | Five Towns | Flatbush |
+  |---|---|---|
+  | sea level | 159, missed 2 | 166, missed 46 |
+  | the ground of the usual winner | 55, missed 0 | 48, missed 0 |
+  | each spot's own ground | 83, missed 19 | 73, missed 17 |
+
+  Miami, Denver, Pittsburgh and Hebron missed nothing. The website's air is one set of columns at their real heights
+  for the whole area, as in the first two rows, not the third.
+
+  Tracing each event's spots alone (`needed=1`, below) has a price in the same case: a spot kept only for sunset
+  could catch some of what the sunrise shortlist misses. With the made-up inversion at sea level, how far off the
+  time is with each event's spots against with all of them: Miami's sunrise 29 s against 8.6, its sunset 10.7
+  against 0; the Five Towns' sunrise 3.8 against 1.1, Flatbush's 4.8 against 1.1. In standard air and in the real
+  forecasts tried it changed nothing beyond the 0.3 s above. `make_horizon.py
   --all-spots` writes every candidate, and the website's `_denoDebug/checkVantage.mjs` compares the two, to
   repeat the check on the server's own terrain.
 
@@ -231,10 +259,12 @@ calculator adds Earth curvature and refraction for the day's air.
   -5.0 to +3.4 s) covered sunrise only, at one place, and against other spots than the ones it chose from, so
   it measured the choice's error only mixed with the two grids' difference.
 
-  The cost: an area of ~700 candidates takes ~4-10 minutes of one core (0.35-0.85 s a spot: horizon timing
-  learns it), so `prebuild.py` computes the places visitors use ahead of them; and the answer is larger
-  (1-2 MB gzipped for 16-140 kept spots, against ~0.2 MB) and the browser traces every kept spot (~0.2-0.6 s
-  a day where it traced ~0.05-0.13 s). ChaiTables' circle (8 km around the person by default) is not copied:
+  The cost is computing time (the live server made 63 horizons, most of them areas, in 31 minutes on 27 December
+  2026), so `prebuild.py` computes the places visitors use ahead of them; and size. The 50 or so areas it had just
+  made then kept 11 to 596 spots (mostly 50 to 250) and take 0.2 to 14.5 MB gzipped as stored (mostly 1 to 5; a website visitor
+  downloads a packed part of that). The website traces the kept spots in the background: 0.02-0.1 s a day for
+  sunrise in standard air on a desktop computer (Miami, Five Towns, Flatbush, Denver, Pittsburgh, Hebron).
+  ChaiTables' circle (8 km around the person by default) is not copied:
   the area is the official one the person is in, the same for everyone in it.
 
 The response's `terrain.algo` numbers these versions of the method: 3 added `alternates` and `floorM`, 4
@@ -246,13 +276,22 @@ surface ones.
 
 ### Caching, slow first answers and worker processes
 
-Each answer is cached in `<data_dir>/horizons`, so a place costs its computation once (point: ~1 s;
-0.8 km vantage search: ~5–10 s; minutes the first time its terrain data is downloaded and built). A computation
+Each answer is cached in `<data_dir>/horizons`, so a place costs its computation once (a point about a second, an area
+seconds to minutes by its number of spots; minutes more the first time its terrain is downloaded and built). A computation
 runs in the background: a request waits for it up to `terrain.answer_within_s` (45 s, under nginx's 120 s and
 Cloudflare's 100 s) and is otherwise answered 503 with `"computing": true` and `"retryAfterS"` (also the
 `Retry-After` header); asking again joins the same computation instead of starting another, and once it is done
 the answer is the stored file. A computation that fails is reported to the next request, and the one after
 tries again.
+
+**After a new algorithm** (`terrain.ALGO_VERSION`) every stored horizon is out of date at once, and computing them
+again takes days. With `stale=1` a place whose new horizon isn't ready is answered at once with the one an earlier
+algorithm made from the same terrain (`OLDEST_STAND_IN_ALGO` in `serve.py` is the oldest that will do), while the new
+one is computed: `"outdated": true`, its own `terrain.algo`, kept by caches for 10 minutes. It also stands in while the
+server takes no more work or a computation failed. The drawback is that a time can then move by some seconds when the
+new horizon arrives. So it has to be asked for: the website does for a place it has nothing stored for, and then asks
+again without it (a visitor who has a stored horizon keeps that one meanwhile); `prebuild.py` and the apps don't, and
+get 503 as before. A change of terrain sources has no stand-in.
 
 The computations run in `terrain.max_parallel` (unset: one per processor core, fewer where memory is short) worker processes, not in the API process. A first horizon
 is CPU-bound Python and numpy for seconds to minutes, and the API process answers every request in threads
@@ -561,7 +600,7 @@ of rebuilt tiles within `max_km`) and, where fine data covers it, `terrain.fine.
 sources' signature; with `-partial` added while a chunk there failed to build, and then not cached, so the
 next request tries again), as `"terrain": {"layers": <version>, "sources": [...], "fine": {"signature", "version",
 "withinKm", "sources"}}`. Both versions are part of its cache key. `GET /v1/terrain-version` takes the same query as
-`/v1/horizon` and answers with them alone (`{"fine": ..., "layers": ...}`, and `"datum": "EGM2008"` when
+`/v1/horizon` and answers with them alone (`{"fine": ..., "layers": ..., "algo": ..., "base": ...}`, an area's `boundary`, and `"datum": "EGM2008"` when
 layered terrain is on), without computing the horizon
 (building the fine chunks it would read if needed; a request waits `terrain.tile_answer_within_s` for that, then gets 503 "computing" like a first horizon). royzmanimwebsite asks it about once a day for each
 stored horizon and downloads the horizon again only when the two differ, so visitors get new terrain
@@ -571,7 +610,9 @@ where it changed and nothing else is downloaded again.
 
 With `area=auto` the client sends only its coordinates; the server finds the official area it is in and
 searches that whole area, so everyone in it gets the same visible sunrise (the earliest anywhere in it) and
-the same latest sunset. The answer is cached per area, not per point. Use `fetchHorizonForArea(SERVER, lat,
+the same visible sunset (the latest). That takes the same air too: the website traces both in the forecast at the spot
+each is seen from (sunset since its `AIR_VERSION` 4; with each person's own forecast, sunsets in one area came out up to
+5.8 s apart). The answer is cached per area, not per point. Use `fetchHorizonForArea(SERVER, lat,
 lon)` from `horizon-client.js`; the client needs no list of places of its own. Areas cover the whole world.
 
 Which area, by the Chai Tables' rule (their introduction, after the *nivreshes* and Rabbi Yosi's praise of
@@ -613,13 +654,9 @@ still approximate the earliest visible time.
 The horizon and terrain-version responses identify the selected geometry with `terrain.boundary`
 (or top-level `boundary` for terrain-version). Changing a ring invalidates the cached search
 even when the box stays fixed. Cached params include `areaId` so prebuilding a small
-village replays its area search even when a direct box request would fit the size limit. Full outlines increase database size and outline transfer costs.
-For rollout, rebuild areas in staging with `--replace --restart` and the default zero tolerance. Check
-source coverage and failed imports before replacing areas.sqlite, restart the service, invalidate
-cached area, horizon and terrain-version responses and prebuild popular areas. Check that both
-endpoints agree on the boundary and each returned observer passes area_contains before releasing
-the client. Keep the old database and service revision together for rollback. Rebuilding preserves
-the supplied geometry and cannot correct omissions or generalization in the original dataset.
+village replays its area search even when a direct box request would fit the size limit. (Before algorithm 8 an area was
+stored by its box alone: `prebuild.py` takes such a box for the area it belongs to.) Full outlines make the database and
+the answers with an outline larger, and are only as good as the source they come from.
 
 The `area` in an answer is `{"id", "name", "kind", "level", "source", "country", "bbox", "radiusKm"}` without
 the boundary, and neighbouring areas' boxes overlap. A client that stores the answer and wants to reuse it for

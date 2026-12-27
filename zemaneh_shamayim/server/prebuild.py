@@ -106,15 +106,19 @@ def regions(only: str | None = None) -> list[dict]:
     return out
 
 
-def stored_params(stored: dict) -> dict:
+def stored_params(stored: dict, algo: int | None = None) -> dict:
     """A cached horizon's "params" (terrain.horizon_set's: lat, lon, radiusKm, bbox, gridM, eyeM, heightM, minKm,
     maxKm, moon) as Horizons.params gives them, the request's (radius_km, grid_m, eye, height, min_km, moon): what
-    the query is made from. grid_m only counts with a radius or a box (horizon_set is given 100 otherwise)."""
+    the query is made from. grid_m only counts with a radius or a box (horizon_set is given 100 otherwise).
+    algo: the horizon's terrain.algo (default: today's); one from before areas were stored by their ID may be an area's ("maybe_area")."""
+    from zemaneh_shamayim.server import serve  # noqa: PLC0415
     p = {"lat": stored["lat"], "lon": stored["lon"], "bbox": stored.get("bbox"),
          "radius_km": stored.get("radiusKm") or 0.0, "grid_m": stored.get("gridM"), "eye": stored["eyeM"],
          "height": stored.get("heightM"), "min_km": stored["minKm"]}
     if "areaId" in stored:
         p["area_id"] = stored["areaId"]
+    elif p["bbox"] and algo is not None and algo < serve.AREA_KEY_ALGO:
+        p["maybe_area"] = True
     if stored.get("borders") is False:
         p["borders"] = False
     if stored.get("moon"):
@@ -174,14 +178,16 @@ def area_query_for_box(index, cfg: dict, bbox: list[float], area_id: str | None 
 
 
 def requery(p: dict, cfg: dict, index) -> dict[str, str] | None:
-    """Replay the original search options, resolving an official area by an interior point."""
+    """Replay the original search options, resolving an official area by an interior point. An old box small enough
+    for a visitor to have asked for is an area's when it is exactly that area's box."""
     q = query_from_params(p)
-    if not p.get("bbox") or ("area_id" not in p and
-                             areas.half_diagonal_km(p["bbox"]) <= float(cfg["terrain"]["max_radius_km"])):
+    own = "area_id" not in p and (not p.get("bbox") or
+                                  areas.half_diagonal_km(p["bbox"]) <= float(cfg["terrain"]["max_radius_km"]))
+    if own and not p.get("maybe_area"):
         return q
     aq = index is not None and area_query_for_box(index, cfg, p["bbox"], p.get("area_id"))
     if not aq:
-        return None
+        return q if own else None
     return {**aq, **{k: q[k] for k in ("grid_m", "eye", "min_km", "moon", "borders") if k in q}}
 
 
@@ -225,29 +231,57 @@ def visitors(logs: list[Path], cfg: dict, index) -> dict[tuple, int]:
     return {k: len(who) for k, who in places_.items()}
 
 
-def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None) -> list[dict[str, str]]:
-    """Every horizon in the server's cache, as the query that asks for it again (one per distinct query: the same
-    place under an old and a new key is asked for once). With access logs, the places the most visitors asked
-    for come first (visitors); the others follow in the files' order."""
-    from zemaneh_shamayim.server import serve  # noqa: PLC0415
-    index = areas.AreaIndex(serve.areas_path(cfg))
-    index.refresh()
-    if index.stamp is None:
-        index = None
-    seen, out, keys, bad, gone = set(), [], [], 0, 0
+def read_params(f: Path) -> dict:
+    """A cached horizon's params (stored_params). They and its terrain are written last, after megabytes of points
+    that needn't be parsed (serve.py Horizons._build)."""
+    raw = gzip.decompress(f.read_bytes())
+    at = raw.rfind(b'"params":{')
+    try:
+        end = json.loads(b"{" + raw[at:]) if at > 0 else json.loads(raw)
+    except ValueError:
+        end = json.loads(raw)
+    return stored_params(end["params"], (end.get("terrain") or {}).get("algo", 1))
+
+
+def cached_queries(horizons_dir: Path, cfg: dict, index):
+    """(file, its params, the query that asks for it again) for every horizon in the server's cache, in the files'
+    order. The query is None for an area that is no longer in the index. Unreadable files are left out, and counted
+    in the log, as is the progress: it takes minutes."""
+    bad = 0
     files = sorted(horizons_dir.glob("*.json.gz"))
     log.info("reading the %d horizons in the cache (a few minutes)", len(files))
     progress = Progress("cache read", len(files))
     for n, f in enumerate(files, 1):
-        progress.step(n - 1, f"; {len(out)} distinct places")
+        progress.step(n - 1)
         try:
-            p = stored_params(json.loads(gzip.decompress(f.read_bytes()))["params"])
+            p = read_params(f)
             q = requery(p, cfg, index)
         except (OSError, ValueError, KeyError, TypeError) as e:
             bad += 1
             if bad <= 3:                                  # the reason, for the first few
                 log.info("couldn't read %s: %s: %s", f.name, type(e).__name__, e)
             continue
+        yield f, p, q
+    progress.step(len(files))
+    if bad:
+        log.info("%d cached files couldn't be read (skipped)", bad)
+
+
+def area_index(cfg: dict):
+    """The official areas' index, or None without an areas file."""
+    from zemaneh_shamayim.server import serve  # noqa: PLC0415
+    index = areas.AreaIndex(serve.areas_path(cfg))
+    index.refresh()
+    return None if index.stamp is None else index
+
+
+def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None) -> list[dict[str, str]]:
+    """Every horizon in the server's cache, as the query that asks for it again (one per distinct query: the same
+    place under an old and a new key is asked for once). With access logs, the places the most visitors asked
+    for come first (visitors); the others follow in the files' order."""
+    index = area_index(cfg)
+    seen, out, keys, gone = set(), [], [], 0
+    for _, p, q in cached_queries(horizons_dir, cfg, index):
         if q is None:
             gone += 1
             continue
@@ -256,9 +290,7 @@ def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None) -> lis
             seen.add(key)
             out.append(q)
             keys.append(place_key(p["lat"], p["lon"], p["bbox"]))
-    progress.step(len(files), f"; {len(out)} distinct places")
-    if bad:
-        log.info("%d cached files couldn't be read (skipped)", bad)
+    log.info("%d distinct places", len(out))
     if gone:
         log.info("%d cached areas' horizons whose area isn't in areas.sqlite any more (skipped)", gone)
     if logs:

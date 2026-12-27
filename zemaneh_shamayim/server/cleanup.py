@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lists, and on request deletes, the terrain caches the config no longer uses.
+"""Lists, and on request deletes, the terrain caches and horizons that are no longer used.
 
     sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup             # only lists them
     sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup --delete
@@ -12,15 +12,22 @@ one after that means building its terrain again.
 Run it with the code and config the service runs: "in use" means by them. Only folders named like a signature
 are listed, and a kind whose current folder doesn't exist yet is left alone (nothing to tell it apart by: a wrong
 config, or the new version not run yet).
+
+A horizon is stored under the settings, terrain and algorithm it was made with, so a new one leaves the old. An old
+one is listed only once its place has a current one: until then it is what prebuild.py knows the place by, and what a
+visitor is shown meanwhile (serve.py, stale=1). Reading them all takes minutes.
 """
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import re
 import shutil
 from pathlib import Path
 
 from zemaneh_shamayim.common import load_config
+from zemaneh_shamayim.server import prebuild, serve
 from zemaneh_shamayim.terrain import dem_layers, sea, terrain_base
 
 SIGNATURE = r"[0-9a-f]{10}"
@@ -60,6 +67,32 @@ def unused(cfg: dict) -> tuple[list[tuple[str, Path]], list[str]]:
     return out, notes
 
 
+def replaced_horizons(cfg: dict) -> tuple[list[Path], int]:
+    """(the stored horizons whose place has a current one beside them, how many old ones have none yet)."""
+    horizons = serve.Horizons(cfg, worker=True)
+    index = prebuild.area_index(cfg)
+    current: dict[str, Path | None] = {}
+    out, waiting = [], 0
+    for f, _, query in prebuild.cached_queries(horizons.dir, cfg, index):
+        if query is None:
+            waiting += 1                                   # its area is gone: nothing to tell by
+            continue
+        key = json.dumps(query, sort_keys=True)
+        if key not in current:
+            q, cap = {k: [v] for k, v in query.items()}, None
+            try:
+                if "area" in q:
+                    q, _, cap = serve.resolve_area(index, cfg, q)
+                current[key] = horizons.stored(horizons.params(q, cap))[0]
+            except ValueError:                             # refused by today's settings, so never computed again
+                current[key] = None
+        if current[key] is None:
+            waiting += 1
+        elif f != current[key]:
+            out.append(f)
+    return out, waiting
+
+
 def size(folder: Path) -> int:
     """Bytes freed by deleting the folder: a file also linked from elsewhere (README, hard links) frees none."""
     total = 0
@@ -71,11 +104,20 @@ def size(folder: Path) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="List (or delete) terrain caches the config no longer uses.")
+    ap = argparse.ArgumentParser(description="List (or delete) terrain caches and horizons that are no longer used.")
     ap.add_argument("--config", default=None, help="config.json (default: in the repository folder)")
     ap.add_argument("--delete", action="store_true", help="delete them (default: only list)")
     a = ap.parse_args(argv)
-    found, notes = unused(load_config(a.config))
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    cfg = load_config(a.config)
+    found, notes = unused(cfg)
+    # (reading the horizons opens the terrain, which starts its folder: a second run would then take a wrong config's
+    # empty folder for the one in use)
+    old, waiting = ([], 0) if notes else replaced_horizons(cfg)
+    if notes:
+        notes.append("horizons left alone too")
+    if waiting:
+        notes.append(f"horizons: {waiting} old ones kept, their places have no current one yet (deploy/prebuild.sh)")
     for note in notes:
         print(note)
     total = 0
@@ -85,7 +127,15 @@ def main(argv=None) -> int:
         print(f"{'deleting' if a.delete else 'unused'}  {kind:14} {n / 1e9:8.1f} GB  {folder}", flush=True)
         if a.delete:
             shutil.rmtree(folder)
-    if not found:
+    if old:
+        n = sum(f.stat().st_size for f in old)
+        total += n
+        print(f"{'deleting' if a.delete else 'unused'}  {'horizons':14} {n / 1e9:8.1f} GB  {len(old)} files in {old[0].parent}",
+              flush=True)
+        if a.delete:
+            for f in old:
+                f.unlink()
+    if not found and not old:
         print("nothing unused to delete")
     elif a.delete:
         print(f"freed {total / 1e9:.1f} GB")

@@ -175,6 +175,10 @@ def areas_part(cfg, tmp: Path):
     check(query and query.get("area") == "auto" and query.get("borders") == "0", "replay it past its borders")
     village.pop("areaId")
     check("bbox" in prebuild.requery(prebuild.stored_params(village), cfg, index), "keep explicit box searches")
+    query = prebuild.requery(prebuild.stored_params(village, 7), cfg, index)
+    check(query.get("area") == "auto" and "bbox" not in query, "before algorithm 8 a village's box was the village")
+    nowhere = {**village, "bbox": [32.001, 35, 32.02, 35.02]}
+    check("bbox" in prebuild.requery(prebuild.stored_params(nowhere, 7), cfg, index), "  and another box a visitor's")
     qs = prebuild.region_area_queries({**cfg, "data_dir": str(tmp)}, [29.4, 34.2, 33.4, 35.95])
     check(len(qs) == 2, "the small city once (not its neighbourhoods) and the village; nothing abroad")
     check(all(q["area"] == "auto" for q in qs), "asked for as the website asks (area=auto)")

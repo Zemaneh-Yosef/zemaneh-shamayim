@@ -9,6 +9,7 @@ replacement is the one called; test_horizon_workers.py runs real ones in worker 
 """
 from __future__ import annotations
 
+import gzip
 import json
 import sys
 import tempfile
@@ -116,6 +117,42 @@ def run(tmp: Path):
     calls["fail"] = False
     st, body, _ = get(other)
     check(st == 503 and body.get("computing") and calls["n"] == 3, "the next request tries again")
+
+    print("4. an older algorithm's horizon meanwhile (stale=1)")
+    def finish():
+        while any(not j["done"].is_set() for j in list(hz.jobs.values())):
+            time.sleep(0.05)
+
+    finish()
+    place = base.replace("lat=31.5", "lat=31.7")
+    p = hz.params({"lat": ["31.7"], "lon": ["35.5"]})
+    old = hz._file(p, hz.layers_version(p), None, serve.OLDEST_STAND_IN_ALGO)
+    old.write_bytes(gzip.compress(json.dumps({"mode": "point", "points": [{"ground": 1.0}], "terrain": {"algo": 7}},
+                                             separators=(",", ":")).encode()))
+    n = calls["n"]
+    t0 = time.monotonic()
+    st, body, hdr = get(place + "&stale=1")
+    check(st == 200 and body["outdated"] is True and body["terrain"]["algo"] == 7 and time.monotonic() - t0 < 0.3,
+          "sent at once, marked outdated, with its own terrain")
+    check("max-age=600" in hdr.get("CDN-Cache-Control", ""), f"kept by caches for minutes only")
+    st, body, _ = get(place)
+    check(st == 503 and body["computing"] and calls["n"] == n + 1, "without stale=1: computing, the one computation begun by it")
+    st, body, _ = get(place.replace("31.7", "31.8") + "&stale=1")
+    check(st == 503 and body["computing"], "a place with no older one: computing")
+    finish()
+    st, body, hdr = get(place + "&stale=1")
+    check(st == 200 and "outdated" not in body and body["points"][0]["ground"] == 100.0 and "max-age=2592000" in hdr["CDN-Cache-Control"],
+          "once computed, the new one, for as long as ever")
+    hz._file(p, hz.layers_version(p), None, terrain.ALGO_VERSION).unlink()
+    calls["fail"] = True
+    check(get(place + "&stale=1")[1].get("outdated"), "asked again")
+    finish()
+    st, body, _ = get(place + "&stale=1")
+    check(st == 200 and body.get("outdated"), "a failed computation: still the older one")
+    calls["fail"] = False
+    hz.max_jobs = 0
+    st, body, _ = get(place + "&stale=1")
+    check(st == 200 and body.get("outdated") and get(place)[0] == 503, "and while the server takes no more work")
     srv.shutdown()
     print("OK")
 

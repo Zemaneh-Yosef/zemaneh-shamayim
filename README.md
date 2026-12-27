@@ -105,7 +105,7 @@ each) download; after that it is cached. The answer, shortened:
                          ...],                       // one entry per 0.1° of azimuth
              "sunset": [...], "wins": [...]}],
  "params": {"radiusKm": 0.0, "eyeM": 1.8, "minKm": 1.0, "maxKm": 150.0, ...},
- "terrain": {"layers": "7e51933456", "sources": [...], "algo": 4}}
+ "terrain": {"layers": "7e51933456", "sources": [...], "algo": 8, "base": "acb1644f06"}}
 ```
 
 Each entry is the highest point on the horizon in that direction: how far away it is and how high. The app
@@ -576,8 +576,16 @@ sudo -u zmanim-sky nohup deploy/prebuild.sh --region-areas > prebuild.log 2>&1 &
 sudo -u zmanim-sky deploy/prebuild.sh --dry-run                                    # only say what it would do
 ```
 
-`--popular /var/log/nginx/access.log /var/log/nginx/access.log.1` does the places the most visitors have asked for
-first (the service user needs to read the logs: with `systemd-run`, add `-p SupplementaryGroups=adm`).
+`--popular` with nginx's logs does the places the most visitors have asked for first. After a new algorithm it runs for
+days, so give it a unit of its own, which outlives the login (the service user needs the `adm` group to read the logs):
+
+```sh
+sudo systemd-run --unit=zmanim-prebuild --uid=zmanim-sky -p SupplementaryGroups=adm -p Nice=10 \
+  --working-directory=/opt/zmanim-sky-server /opt/zmanim-sky-server/deploy/prebuild.sh \
+  --popular /var/log/nginx/access.log /var/log/nginx/access.log.1
+journalctl -fu zmanim-prebuild                # its progress
+sudo systemctl stop zmanim-prebuild           # what is done stays done: started again, it goes through the rest
+```
 
 * **Where**: the *demand*, every horizon in the API's cache (`<data_dir>/horizons`), so the places visitors
   actually asked for, anywhere; the *places*, `deploy/prebuild-places.txt`, the main communities, for a first
@@ -591,8 +599,8 @@ first (the service user needs to read the logs: with `systemd-run`, add `-p Supp
   (18%), 41 min 10 s so far, about 3 h 05 min left`), in the file you redirect to, so `tail -f prebuild.log` shows it.
   The time left is the average so far, rough while the first horizons are still computing.
 * **After a deploy that changed the cache key**, the old files are still in `<data_dir>/horizons` under their old
-  keys: they are the demand. Keep them until this has run once; the old ones can then be removed (they are no
-  longer read).
+  keys: they are the demand, and what a place's first visitors get while the new one is computed (`stale=1`). It never
+  takes such an old one for done. Keep them until this has run; then `server.cleanup` (Upgrading, below) removes them.
 * `--region-areas` also asks for the horizon of every official area in the regions (Israel: a few thousand, hours
   of CPU), one per area the city rule picks.
 * For the listed places only: `--tiles` (1″ tiles), `--fine` (fine terrain, only where its sources have data:
@@ -669,9 +677,10 @@ built before it; a surface whose tile couldn't be built is left for the next run
 
 Then `server.prebuild --horizons` computes the horizons themselves, quickly, from the terrain now in place.
 
-**Old terrain.** Changing the terrain sources or the base level's settings starts new cache folders
+**Old terrain and horizons.** Changing the terrain sources or the base level's settings starts new cache folders
 (`dem-layers/<signature>`, `dem-fine/<signature>`, `base-surfaces/<signature>-<signature>`) and leaves the old ones,
-which can be hundreds of GB. Once the new version is checked, list and then delete them:
+which can be hundreds of GB; a new horizon algorithm leaves the old horizons. Once the new version is checked, list and
+then delete them:
 
 ```sh
 sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup             # lists them, deletes nothing
@@ -679,7 +688,8 @@ sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup --delete
 ```
 
 It lists only folders named like a signature and not the ones the config uses, and leaves a kind alone while the
-folder in use isn't there yet. Going back to the old version afterwards means building its terrain again.
+folder in use isn't there yet. An old horizon is listed only when its place has a current one, so it can be run while a
+prebuild is still going (reading them takes minutes). Going back to the old version afterwards means building its terrain again.
 
 A running backfill or fetch keeps its old code until it ends. If an upgrade adds fields to the GFS fetch,
 the next fetcher run sees that the stored cycle lacks them and downloads it again; until then the API
@@ -699,11 +709,12 @@ horizon 30 days, a forecast 30 minutes) for Cloudflare, which can be purged, and
 most `cdn.browser_max_age_s` (a day) for browsers, which can't. Both carry `stale-if-error`
 (`cdn.stale_if_error_s`, a day): while the server is down, Cloudflare keeps serving the last good answer.
 Answers not to keep (`/v1/status`, a horizon still computing) are `no-store`; a horizon built while a
-fine-terrain chunk could not be (it is built again on a later request) is kept 10 minutes.
+fine-terrain chunk could not be (it is built again on a later request), and an older one standing in for one still
+computing (`stale=1`), are kept 10 minutes.
 
 Every cacheable answer also carries an `ETag` (and `Vary: Accept-Encoding` where gzip is optional): a
 browser past its day, or Cloudflare, asks again with `If-None-Match` and gets `304 Not Modified` without the
-body while the answer is unchanged, so a horizon (50–300 KB) or a tile is not sent twice.
+body while the answer is unchanged, so a horizon (up to several MB for an area) or a tile is not sent twice.
 
 </details>
 
@@ -828,11 +839,11 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_peaks.py` | an area's vantage spots as ChaiTables' Mosaic Search finds them, on made-up terrain: its 1 km squares and quarter-square checks, eye 1.8 m; a plain slope (no true peak, the area's highest point kept), one peak per hill and the lower of two tops 180 m apart dropped, the highest kept under a cap, and the vantage search taking the grid and the peaks together, keeping exactly the spots whose full horizon is the lowest somewhere, each with both sides whole |
 | `test_kernel.py` | the compiled angle calculation (skipped where it isn't built) gives numpy's answers for points, the Moon, fine terrain with holes, a measured sea, int16 and float32 tiles, places west and south of 0, and areas, and an area traced on 8 threads gives the same answer as one at a time |
 | `test_migrate.py` | `terrain.migrate`: the new folders are built from the names in the old ones (a land tile and a fine chunk equal to the old, sea / no-land tiles and empty chunks built a few at a time and the rest hard-linked, none linked when a sample comes out differently, `--no-link`, `--dry-run`, a second run with nothing to do); fewer processes when memory is short or one is killed; the tiles under the base surfaces are built before them |
-| `test_cleanup.py` | `server.cleanup` lists only old cache folders, deletes only with `--delete`, and leaves a kind alone when the folder in use isn't there |
+| `test_cleanup.py` | `server.cleanup` lists only old cache folders, deletes only with `--delete`, and leaves a kind alone when the folder in use isn't there; old horizons only where their place has a current one, areas (before and since they were stored by ID) and points |
 | `test_horizon_workers.py` | horizons computed in worker processes: real searches on a synthetic tile outside the API process, one computation per place when 8 ask at once (more than `api.max_threads`), cached answers quick while two vantage searches run, a killed worker reported once and the pool started anew, errors carried back, the search time learned from the worker |
 | `test_request_limits.py` | what requests alone cannot make the server do: a map tile's zoom checked before any arithmetic on it, non-finite parameters refused, at most `terrain.max_waiting` requests waiting and `terrain.max_jobs` computations queued (the rest told "computing" at once), old finished jobs dropped, nothing fetched or built on a nearly full disk (`terrain.min_free_gb`) while stored answers are served |
 | `test_horizon_pack.py` | `/v1/horizon?packed=1`: every value comes back exactly; without base candidates; only some dates' directions, in whole blocks, holding every direction the Sun passes from the equator to 58 degrees; what the form can't hold sent as it is |
-| `test_horizon_pending.py` | a slow first horizon: answered 503 "computing" in time with an estimate from the work left (the tiles its rays cross), computed once in the background however often it is asked for, then served; the timings learned and kept; a failure reported once, then retried |
+| `test_horizon_pending.py` | a slow first horizon: answered 503 "computing" in time with an estimate from the work left (the tiles its rays cross), computed once in the background however often it is asked for, then served; the timings learned and kept; a failure reported once, then retried; with `stale=1` an older algorithm's horizon at once, marked and kept for minutes, also when the computation fails or the server takes no more work, and the new one once it is there |
 | `test_area_answer.py` | an area's horizon answer: the same bytes as merging the parsed answer, kept in memory, quick when asked again |
 | `test_areas.py` | build_areas.py (whole countries, the municipal and finer geoBoundaries levels, the big sources streamed, `--only`, a failed source keeping a country's areas, a killed build resumed), the lookup by both rules, `area=auto` / `finest` (with and without `outline=1`), a rebuilt file swapped in |
 | `test_light_pollution.py` (rasterio) | the light-pollution lookup on synthetic atlas tiles (pixel indices against the tiles' georeferencing, reads across tile edges, area masks and percentiles, LERC copies, downloads filling gaps, conversion on download, the HTTP endpoint; the server's background downloads answering 503 "computing" with an estimate, and ETag / 304 revalidation) |
@@ -843,7 +854,7 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_terrain_tiles.py` | `/v1/terrain-tiles` on a synthetic 1″ tile (heights at the pixel centres, the quarter-metre Paeth-filtered Terrarium encoding, the disk cache and its revisions, re-encoding the previous format, 404s with and without `pending`, a slow tile answered 503 `computing` with an estimate, then served) |
 | `test_cesium_terrain.py` | `/v1/cesium-terrain` on a synthetic 1″ tile, decoded independently: vertex heights, edges, winding, normals against the slope, `layer.json`, AWS's heights for coarse levels and missing data (kept apart until the server has the data), the disk cache, `build` ahead of time (each level within its reach, out to the earth's curve, with parents) |
 | `test_cdn.py` | the caching headers (browsers a day, the CDN the full lifetime, stale-if-error, tags; a partial horizon 10 minutes), purge requests as Cloudflare's API takes them, and purging only what changed (a tile revision, a new areas.sqlite), a refused purge retried |
-| `test_prebuild.py` | `prebuild.py`: real horizons computed by the API on a synthetic slope (a point, a height with its own eye, a radius, a small box, the moon's, an official area's) read back from its cache files and asked for again, each the same cache entry with nothing new computed (an area's box asked for as the area); a 503 asked again after its `retryAfterS`; one horizon per area the city rule picks in a region; and a dry run doing nothing |
+| `test_prebuild.py` | `prebuild.py`: real horizons computed by the API on a synthetic slope (a point, a height with its own eye, a radius, a small box, the moon's, an official area's) read back from its cache files and asked for again, each the same cache entry with nothing new computed (an area's box asked for as the area, also from before areas were stored by ID); a 503 asked again after its `retryAfterS`; one horizon per area the city rule picks in a region; and a dry run doing nothing |
 | `test_era5.py` | ERA5 profiles for past dates on synthetic NetCDF files in both CDS layouts (what is requested, time interpolation, ground-following, the command line) |
 | `test_sonde.py` | radiosonde profiles on a synthetic IGRA file (missing heights and values IGRA's quality control removed, the three versions, which sounding a date gets) |
 | `test_observations.py` | each of Keller's observation formats (`.DAT`, `.001`, the spreadsheet through a stand-in for xlrd, Golan's and Zuriel's CSVs), leap days, and the CSV written from several files |
