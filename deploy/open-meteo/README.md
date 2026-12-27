@@ -6,8 +6,13 @@ answer (its `assets/js/astro/open-meteo-server.js`).
 
 - `refresh.sh`, every 5 minutes: compares each model's official record with the copy's and downloads the models with a
   new run, so the schedule is the weather services' own. Nothing is downloaded when nothing changed. Files no run has
-  rewritten for 10 days are deleted, and it stops when less than 100 GB is free.
-- `runs.py`: writes `runs.json`, by which the website knows the copy is up to date.
+  rewritten for 10 days are deleted first, and nothing is downloaded while less than 100 GB is free (`deploy/prebuild.sh`
+  stops before that). A download is given up after 30 minutes, so that one that hangs doesn't hold up the others.
+- `runs.py`: writes `runs.json`, by which the website knows which models of the copy are up to date (`checkedAt`, each one's
+  last successful check, from the files in `checks/`). A model not checked for an hour is asked of the hosted service
+  where it is needed; the others stay in use. The journal names it: `journalctl -u open-meteo-refresh | grep LATE`.
+  Both scripts go in together. Websites and air services from before `checkedAt` read `refreshedAt`, the oldest check of all, so the
+  order of updating doesn't matter, but they still use all of the copy or none.
 - `open-meteo.service`: the API on that copy, on 127.0.0.1:8792. `open-meteo-archive.service`: past weather and haze,
   read from Open-Meteo's storage, on 8791.
 - `open-meteo-air.service` (`install-air.sh`): a place's finished air in one answer, on 127.0.0.1:8793. Its code is the website's

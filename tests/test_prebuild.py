@@ -105,8 +105,37 @@ def api_part(tmp: Path):
         failed = prebuild.Warmer(api, 2, 600).all(qs, "again")
         after = {f.name: f.stat().st_mtime_ns for f in hdir.glob("*.json.gz") if f.name != "broken.json.gz"}
         check(failed == 0 and after == before, "asked for again, each is the same cache entry (nothing new computed)")
+        delete_old_part(api, cfg, hdir, before)
     finally:
         srv.shutdown()
+
+
+def delete_old_part(api: str, cfg: dict, hdir: Path, current: dict):
+    """An old horizon beside each current one, and one of a place the API refuses to compute again."""
+    import shutil
+    old = [hdir / f"old{n}.json.gz" for n in range(len(current))]
+    for src, dst in zip(sorted(current), old):
+        shutil.copy(hdir / src, dst)
+    waiting = hdir / "waiting.json.gz"                     # a place without a current one
+    body = json.loads(gzip.decompress((hdir / sorted(current)[0]).read_bytes()))
+    body["params"].update(lat=31.99, lon=35.99, bbox=None, radiusKm=0.0)
+    for k in ("areaId", "borders", "heightM", "moon"):
+        body["params"].pop(k, None)
+    waiting.write_bytes(gzip.compress(json.dumps(body, separators=(",", ":")).encode()))
+
+    keep = prebuild.OldHorizons(cfg)
+    qs = prebuild.demand(hdir, cfg, None, keep.files)
+    check(sum(map(len, keep.files.values())) == 2 * len(current) + 1, "every file known by its place")
+    check(prebuild.Warmer(api, 2, 600).all(qs[:0], "none") == 0 and all(f.exists() for f in old), "nothing deleted by looking")
+    for q in qs:
+        if q.get("lat") == "31.99000":
+            keep.replaced(q)                               # as after a partial answer, which isn't stored
+    check(waiting.exists(), "a place without a stored current one keeps its old one")
+    qs = [q for q in qs if q.get("lat") != "31.99000"]
+    check(prebuild.Warmer(api, 2, 600, None, keep).all(qs, "with --delete-old") == 0, "asked for again, deleting as it goes")
+    check(not any(f.exists() for f in old) and keep.count == len(old), "each place's old one gone once its current one is there")
+    check(all((hdir / f).exists() for f in current) and waiting.exists(), "  the current ones, and the place still waiting, stay")
+    waiting.unlink()
 
 
 class FakeAPI(BaseHTTPRequestHandler):
@@ -140,6 +169,11 @@ def warmer_part():
         failed = w.all([{"lat": "1", "lon": "2"}, {"lat": "3", "lon": "4", "gz": "1"}, {"bad": "1"}], "test")
         check(w.done == 2 and failed == 1, "two horizons in, the 400 given up")
         check(sorted(FakeAPI.seen.values()) == [1, 2, 2], "each 503 asked again once, the 400 not")
+        FakeAPI.seen.clear()
+        room = [True, False]
+        w = prebuild.Warmer(f"http://127.0.0.1:{srv.server_port}", 1, 10, SimpleNamespace(low=lambda: not (room.pop(0) if room else False)))
+        check(w.all([{"lat": str(n), "lon": "1"} for n in range(5)], "full") == 4 and w.done == 1 and w.stopped and len(FakeAPI.seen) == 1,
+              "the disk full: what is under way is finished, nothing more is asked for")
     finally:
         srv.shutdown()
     try:
@@ -206,6 +240,18 @@ def dry_run_part(tmp: Path):
     check(not (tmp / "data" / "base-surfaces").exists(), "nothing built")
 
 
+def full_disk_part(tmp: Path):
+    print("  a full disk")
+    conf = tmp / "config.json"
+    conf.write_text(json.dumps({"data_dir": str(tmp)}))
+    ran = []
+    real, prebuild.run = prebuild.run, lambda *a: ran.append(a) or True
+    try:
+        check(prebuild.main(["--config", str(conf), "--min-free-gb", "1e9"]) == 1 and not ran, "stops before building anything, and says it isn't done")
+    finally:
+        prebuild.run = real
+
+
 def progress_part():
     now = [0.0]
     p = prebuild.Progress("things", 200, every_s=15.0, clock=lambda: now[0])
@@ -249,6 +295,8 @@ def main():
         areas_part(cfg, Path(d))
     with tempfile.TemporaryDirectory() as d:
         dry_run_part(Path(d))
+    with tempfile.TemporaryDirectory() as d:
+        full_disk_part(Path(d))
     with tempfile.TemporaryDirectory() as d:
         popular_part(cfg, Path(d))
     print("all ok")

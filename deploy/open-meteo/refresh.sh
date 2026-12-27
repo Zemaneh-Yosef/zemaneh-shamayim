@@ -5,7 +5,8 @@
 #
 #     refresh.sh [model ...]      # default: every model below; heights by name only (copernicus_dem90, 10.5 GB, once)
 #
-# OPEN_METEO_HOME: the folder with rootfs/ (the software), local/ (the copy) and public/ (runs.json, for the website).
+# OPEN_METEO_HOME: the folder with rootfs/ (the software), local/ (the copy), checks/ (a file per model, touched when it was
+# last found or brought up to date) and public/ (runs.json, for the website).
 # OPEN_METEO_UNTIL (YYYY-MM-DD): a trial's last day.
 set -u
 T=${OPEN_METEO_HOME:?}; R=$T/rootfs; HERE=$(dirname "$(readlink -f "$0")")
@@ -13,6 +14,7 @@ export DATA_DIRECTORY=$T/local/ ICU_TIMEZONE_FILES_DIR=$R/usr/share/zoneinfo-icu
 LP=$R/lib/x86_64-linux-gnu:$R/usr/lib/x86_64-linux-gnu:$R/usr/lib/swift/linux
 STORAGE=https://openmeteo.s3.amazonaws.com/data
 MIN_FREE_GB=100          # a choice: the rest of the disk is the terrain server's
+MODEL_LIMIT=30m          # a download that hangs: half of the hour the others may go unchecked (runs.py LATE_MS); all 13 took 32 min from nothing
 KEEP_DAYS=10             # files no run has rewritten for this long; the website asks for yesterday at the earliest
 [ -n "${OPEN_METEO_UNTIL:-}" ] && [ "$(date +%F)" \> "$OPEN_METEO_UNTIL" ] && exit 0
 exec 9>"$T/sync.lock"; flock -n 9 || exit 0             # the last one is still downloading
@@ -44,23 +46,32 @@ finished(){ grep -oE '"last_run_modification_time": ?[0-9]+' | grep -oE '[0-9]+$
 # without it, places just outside ICON-D2's area come back without their height
 D2=dwd_icon_d2/static/HSURF.om
 [ -s "$T/local/$D2" ] || { mkdir -p "$T/local/${D2%/*}"; curl -sf -m 60 "$STORAGE/$D2" -o "$T/local/$D2.part" && mv "$T/local/$D2.part" "$T/local/$D2"; }
+mkdir -p "$T/checks"
+checked(){ [ $1 = copernicus_dem90 ] || touch "$T/checks/$1"; }
+# each model's last check, for the website: told before every download too, which can take long
+all=$#
+publish(){ [ $all != 0 ] || python3 "$HERE/runs.py" "$T/local" "$T/checks" "$T/public/runs.json"; }
+# before the downloads, so that a full disk is given room
+old=$(find "$T/local" -type f -name "chunk_*.om" -mtime +$KEEP_DAYS -print -delete | wc -l); [ "$old" = 0 ] || echo "$old old files deleted"
 failed=0
 for m in ${*:-$MODELS}; do
   if [ $m != copernicus_dem90 ]; then
     new=$(curl -sf -m 20 "$STORAGE/$m/static/meta.json" | finished) || { echo "$m: its record can't be read"; failed=1; continue; }
     old=$(finished 2>/dev/null < "$T/local/$m/static/meta.json" || true)
-    [ "$new" = "$old" ] && continue
+    [ "$new" = "$old" ] && { checked $m; continue; }
   fi
-  free=$(df --output=avail -BG "$T" | tail -1 | tr -dc 0-9); [ "$free" -lt $MIN_FREE_GB ] && { echo "STOP: $free GB free"; exit 1; }
+  free=$(df --output=avail -BG "$T" | tail -1 | tr -dc 0-9); [ "$free" -lt $MIN_FREE_GB ] && { echo "$m: NOT DOWNLOADED, $free GB free"; failed=1; continue; }
+  publish || failed=1
+  limit=$MODEL_LIMIT; [ $m = copernicus_dem90 ] && limit=0
   t=$(date +%s); a=$(awk '/eth0/{print $2}' /proc/net/dev); days=3; [ $m = copernicus_dem90 ] && days=3650
-  (cd "$R/app" && "$R/lib64/ld-linux-x86-64.so.2" --library-path "$LP" ./openmeteo-api sync $m $(what $m) --past-days $days \
+  (cd "$R/app" && timeout -k 30 $limit "$R/lib64/ld-linux-x86-64.so.2" --library-path "$LP" ./openmeteo-api sync $m $(what $m) --past-days $days \
     --concurrent 16 --max-concurrent-reads 16) 2>&1 | grep -E "rror|atal" | tail -3 | cut -c1-220
   x=${PIPESTATUS[0]}; [ $x = 0 ] || failed=1
   now=$(finished 2>/dev/null < "$T/local/$m/static/meta.json" || true)
-  [ $x = 0 ] && [ $m != copernicus_dem90 ] && [ "${now:-0}" -lt "$new" ] && { echo "$m: the new run did not arrive"; failed=1; }
+  if [ $x = 0 ]; then
+    if [ $m != copernicus_dem90 ] && [ "${now:-0}" -lt "$new" ]; then echo "$m: the new run did not arrive"; failed=1; else checked $m; fi
+  fi
   echo "$(date +%FT%T) $m exit $x $(( $(date +%s)-t )) s, machine received $(( ($(awk '/eth0/{print $2}' /proc/net/dev)-a)/1000000 )) MB, published $(( ($(date +%s)-${new:-0})/60 )) min ago"
 done
-# the website uses this copy only while runs.json says a check has succeeded lately
-[ $failed = 0 ] && [ $# = 0 ] && python3 "$HERE/runs.py" "$T/local" "$T/public/runs.json"
-old=$(find "$T/local" -type f -name "chunk_*.om" -mtime +$KEEP_DAYS -print -delete | wc -l); [ "$old" = 0 ] || echo "$old old files deleted"
+publish || failed=1
 exit $failed

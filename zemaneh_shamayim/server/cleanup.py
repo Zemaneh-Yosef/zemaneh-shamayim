@@ -4,8 +4,8 @@
     sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup             # only lists them
     sudo -u zmanim-sky venv/bin/python -m zemaneh_shamayim.server.cleanup --delete
 
-Merged tiles (dem-layers), fine chunks (dem-fine) and base-level surfaces (base-surfaces) are each kept in a
-folder named after what they were made from. Changing the sources or settings starts a new folder and leaves the
+Merged tiles (dem-layers), fine chunks (dem-fine), base-level surfaces (base-surfaces) and the map's tiles
+(terrain-tiles, cesium-terrain) are each kept in a folder named after what they were made from. Changing the sources or settings starts a new folder and leaves the
 old one, which can be hundreds of GB. Delete only once the new version has been checked: going back to the old
 one after that means building its terrain again.
 
@@ -20,7 +20,6 @@ visitor is shown meanwhile (serve.py, stale=1). Reading them all takes minutes.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import re
 import shutil
@@ -28,7 +27,7 @@ from pathlib import Path
 
 from zemaneh_shamayim.common import load_config
 from zemaneh_shamayim.server import prebuild, serve
-from zemaneh_shamayim.terrain import dem_layers, sea, terrain_base
+from zemaneh_shamayim.terrain import cesium_terrain, dem_layers, sea, terrain_base, terrain_tiles
 
 SIGNATURE = r"[0-9a-f]{10}"
 
@@ -42,12 +41,22 @@ def current_folders(cfg: dict) -> list[tuple[str, Path, str, str | None]]:
     base = terrain_base.settings(t.get("base"))
     if t.get("sea_level"):
         base["sea"] = sea.SeaLevel(data / t["sea_level"]).signature
-    return [
+    fine_sig = dem_layers.fine_signature(fine)
+    kinds = [
         ("merged tiles", Path(layers.get("dir") or data / "dem-layers"), SIGNATURE, layers_sig),
-        ("fine chunks", Path(fine.get("dir") or data / "dem-fine"), SIGNATURE, dem_layers.fine_signature(fine)),
+        ("fine chunks", Path(fine.get("dir") or data / "dem-fine"), SIGNATURE, fine_sig),
         ("base surfaces", data / "base-surfaces", rf"{SIGNATURE}-(?:{SIGNATURE}|srtm)",
          f"{terrain_base.signature(base)}-{layers_sig or 'srtm'}"),
     ]
+    # the map's tiles are made as they are looked at, so their folder in use may not be there yet: nothing is said of them
+    # then. The one of the format before is still read (terrain_tiles.py), so it isn't an old one
+    made_from = f"{layers_sig or 'srtm'}-{fine_sig or 'nofine'}"
+    for kind, folder, version in (("map tiles", "terrain-tiles", terrain_tiles.FORMAT_VERSION),
+                                  ("3D tiles", "cesium-terrain", cesium_terrain.FORMAT_VERSION)):
+        used = f"v{version}-{made_from}"
+        if (data / folder / used).is_dir():
+            kinds.append((kind, data / folder, rf"(?!v{version - 1}-{made_from}$)v\d+-(?:{SIGNATURE}|srtm)-(?:{SIGNATURE}|nofine)", used))
+    return kinds
 
 
 def unused(cfg: dict) -> tuple[list[tuple[str, Path]], list[str]]:
@@ -77,15 +86,9 @@ def replaced_horizons(cfg: dict) -> tuple[list[Path], int]:
         if query is None:
             waiting += 1                                   # its area is gone: nothing to tell by
             continue
-        key = json.dumps(query, sort_keys=True)
+        key = prebuild.query_key(query)
         if key not in current:
-            q, cap = {k: [v] for k, v in query.items()}, None
-            try:
-                if "area" in q:
-                    q, _, cap = serve.resolve_area(index, cfg, q)
-                current[key] = horizons.stored(horizons.params(q, cap))[0]
-            except ValueError:                             # refused by today's settings, so never computed again
-                current[key] = None
+            current[key] = prebuild.current_horizon(horizons, index, cfg, query)
         if current[key] is None:
             waiting += 1
         elif f != current[key]:

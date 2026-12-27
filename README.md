@@ -601,6 +601,10 @@ sudo systemctl stop zmanim-prebuild           # what is done stays done: started
 * **After a deploy that changed the cache key**, the old files are still in `<data_dir>/horizons` under their old
   keys: they are the demand, and what a place's first visitors get while the new one is computed (`stale=1`). It never
   takes such an old one for done. Keep them until this has run; then `server.cleanup` (Upgrading, below) removes them.
+* `--delete-old` deletes a place's old horizons as soon as its current one is in the cache, instead of leaving them all to
+  `server.cleanup`. Use it once the new version is checked: going back means computing them again. Terrain is never deleted by it.
+* **Disk**: it stops when less than `--min-free-gb` is free (default `terrain.min_free_gb`), keeping what is done. Beside
+  a copy of the forecasts (`/var/lib/open-meteo`) `deploy/prebuild.sh` sets that above what their downloads need: 128 GB.
 * `--region-areas` also asks for the horizon of every official area in the regions (Israel: a few thousand, hours
   of CPU), one per area the city rule picks.
 * For the listed places only: `--tiles` (1″ tiles), `--fine` (fine terrain, only where its sources have data:
@@ -679,7 +683,7 @@ Then `server.prebuild --horizons` computes the horizons themselves, quickly, fro
 
 **Old terrain and horizons.** Changing the terrain sources or the base level's settings starts new cache folders
 (`dem-layers/<signature>`, `dem-fine/<signature>`, `base-surfaces/<signature>-<signature>`) and leaves the old ones,
-which can be hundreds of GB; a new horizon algorithm leaves the old horizons. Once the new version is checked, list and
+which can be hundreds of GB; so do the map's tiles (`terrain-tiles`, `cesium-terrain`), and a new horizon algorithm leaves the old horizons. Once the new version is checked, list and
 then delete them:
 
 ```sh
@@ -854,7 +858,8 @@ python3 tests/run_all.py terrain light     # -v shows each test's output
 | `test_terrain_tiles.py` | `/v1/terrain-tiles` on a synthetic 1″ tile (heights at the pixel centres, the quarter-metre Paeth-filtered Terrarium encoding, the disk cache and its revisions, re-encoding the previous format, 404s with and without `pending`, a slow tile answered 503 `computing` with an estimate, then served) |
 | `test_cesium_terrain.py` | `/v1/cesium-terrain` on a synthetic 1″ tile, decoded independently: vertex heights, edges, winding, normals against the slope, `layer.json`, AWS's heights for coarse levels and missing data (kept apart until the server has the data), the disk cache, `build` ahead of time (each level within its reach, out to the earth's curve, with parents) |
 | `test_cdn.py` | the caching headers (browsers a day, the CDN the full lifetime, stale-if-error, tags; a partial horizon 10 minutes), purge requests as Cloudflare's API takes them, and purging only what changed (a tile revision, a new areas.sqlite), a refused purge retried |
-| `test_prebuild.py` | `prebuild.py`: real horizons computed by the API on a synthetic slope (a point, a height with its own eye, a radius, a small box, the moon's, an official area's) read back from its cache files and asked for again, each the same cache entry with nothing new computed (an area's box asked for as the area, also from before areas were stored by ID); a 503 asked again after its `retryAfterS`; one horizon per area the city rule picks in a region; and a dry run doing nothing |
+| `test_prebuild.py` | `prebuild.py`: real horizons computed by the API on a synthetic slope (a point, a height with its own eye, a radius, a small box, the moon's, an official area's) read back from its cache files and asked for again, each the same cache entry with nothing new computed (an area's box asked for as the area, also from before areas were stored by ID); a 503 asked again after its `retryAfterS`; one horizon per area the city rule picks in a region; `--delete-old` deleting only what has a stored current one; a full disk stopping it; and a dry run doing nothing |
+| `test_open_meteo_refresh.py` | `deploy/open-meteo/refresh.sh` and `runs.py` with stand-in downloads: a model that fails, hangs or has no room falls behind alone (Linux; skipped elsewhere) |
 | `test_era5.py` | ERA5 profiles for past dates on synthetic NetCDF files in both CDS layouts (what is requested, time interpolation, ground-following, the command line) |
 | `test_sonde.py` | radiosonde profiles on a synthetic IGRA file (missing heights and values IGRA's quality control removed, the three versions, which sounding a date gets) |
 | `test_observations.py` | each of Keller's observation formats (`.DAT`, `.001`, the spreadsheet through a stand-in for xlrd, Golan's and Zuriel's CSVs), leap days, and the CSV written from several files |

@@ -30,6 +30,11 @@ What, in this order (each skips what is already done, so a run can be stopped an
                   visitors use, this alone does all of the above.
   --popular LOG.. with --horizons: the stored horizons that the web server's access logs show visitors asking
                   for go first, the most visitors first. The logs are only read; no address is kept.
+  --delete-old    with --horizons: once a place's horizon is in the cache, its old ones (an earlier algorithm's or
+                  terrain's) are deleted, as server.cleanup would. Going back to the version before then means
+                  computing them again.
+  --min-free-gb N stop, with what is done kept, when the disk has less than this free (default terrain.min_free_gb;
+                  deploy/prebuild.sh keeps clear of what the forecasts' downloads need)
   --region-areas  with --horizons: also every official area in the regions (Israel: a few thousand, hours of
                   CPU), so a first visit anywhere there is answered at once
   --3d            the 3D view's terrain tiles for the listed places (cesium_terrain.py build): 15-80 min a city,
@@ -57,7 +62,7 @@ import urllib.request
 from pathlib import Path
 
 from zemaneh_shamayim.areas import areas
-from zemaneh_shamayim.common import ROOT, Progress, fmt_duration  # noqa: F401  (Progress: also read from here)
+from zemaneh_shamayim.common import ROOT, DiskFloor, Progress, fmt_duration  # noqa: F401  (Progress: also read from here)
 
 PLACES_FILE = ROOT / "deploy" / "prebuild-places.txt"
 REGIONS_FILE = ROOT / "deploy" / "prebuild-regions.txt"
@@ -275,17 +280,73 @@ def area_index(cfg: dict):
     return None if index.stamp is None else index
 
 
-def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None) -> list[dict[str, str]]:
+def current_horizon(horizons, index, cfg: dict, query: dict[str, str]) -> Path | None:
+    """The stored horizon today's settings, terrain and algorithm give this query, or None when there is none."""
+    from zemaneh_shamayim.server import serve  # noqa: PLC0415
+    q, cap = {k: [v] for k, v in query.items()}, None
+    try:
+        if "area" in q:
+            q, _, cap = serve.resolve_area(index, cfg, q)
+        return horizons.stored(horizons.params(q, cap))[0]
+    except ValueError:                                     # refused by today's settings, so never computed again
+        return None
+
+
+class OldHorizons:
+    """Deletes a place's old horizons once it has a current one (--delete-old). files: {query_key: its files in the cache}."""
+
+    def __init__(self, cfg: dict):
+        from zemaneh_shamayim.server import serve  # noqa: PLC0415
+        self.cfg, self.index, self.horizons = cfg, area_index(cfg), serve.Horizons(cfg, worker=True)
+        self.files: dict[str, list[Path]] = {}
+        self.lock = threading.Lock()
+        self.count = self.bytes = 0
+
+    def replaced(self, query: dict[str, str]) -> None:
+        with self.lock:
+            files = self.files.get(query_key(query))
+            if not files:
+                return
+            try:
+                current = current_horizon(self.horizons, self.index, self.cfg, query)
+            except Exception as e:                         # noqa: BLE001 (tidying never stops the prebuild)
+                log.warning("old horizons of %s kept: %s", query, e)
+                return
+            if current is None:                            # a partial answer isn't stored: the old one stays
+                return
+            for f in files:
+                if f == current:
+                    continue
+                try:
+                    n = f.stat().st_size
+                    f.unlink()
+                except OSError as e:
+                    if not isinstance(e, FileNotFoundError):
+                        log.warning("couldn't delete %s: %s", f, e)
+                    continue
+                self.count += 1
+                self.bytes += n
+            del self.files[query_key(query)]
+
+
+def query_key(query: dict[str, str]) -> str:
+    return json.dumps(query, sort_keys=True)
+
+
+def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None,
+           files: dict[str, list[Path]] | None = None) -> list[dict[str, str]]:
     """Every horizon in the server's cache, as the query that asks for it again (one per distinct query: the same
     place under an old and a new key is asked for once). With access logs, the places the most visitors asked
-    for come first (visitors); the others follow in the files' order."""
+    for come first (visitors); the others follow in the files' order. files: filled with each query's files (by query_key)."""
     index = area_index(cfg)
     seen, out, keys, gone = set(), [], [], 0
-    for _, p, q in cached_queries(horizons_dir, cfg, index):
+    for f, p, q in cached_queries(horizons_dir, cfg, index):
         if q is None:
             gone += 1
             continue
-        key = json.dumps(q, sort_keys=True)
+        key = query_key(q)
+        if files is not None:
+            files.setdefault(key, []).append(f)
         if key not in seen:
             seen.add(key)
             out.append(q)
@@ -376,13 +437,19 @@ class Warmer:
     """Asks the running API for horizons, `parallel` at a time, until each is in its cache: a 503 "computing"
     is asked again when it says (retryAfterS), as the website does."""
 
-    def __init__(self, api: str, parallel: int, timeout_s: float):
+    def __init__(self, api: str, parallel: int, timeout_s: float, disk: DiskFloor | None = None,
+                 old: OldHorizons | None = None):
+        self.disk, self.old = disk, old
+        self.stopped = False                               # the disk is too full (disk): nothing more is asked for
         self.api, self.parallel, self.timeout_s = api.rstrip("/"), parallel, timeout_s
         self.lock = threading.Lock()
         self.done = self.failed = 0
         self.every_s = 30.0
 
     def one(self, q: dict[str, str]) -> bool:
+        if self.stopped or (self.disk and self.disk.low()):
+            self.stopped = True
+            return False
         url = f"{self.api}/v1/horizon?{urllib.parse.urlencode(q)}"
         for _ in range(200):                              # a first horizon is minutes at most; give up after that
             try:
@@ -390,6 +457,8 @@ class Warmer:
                 req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip"})
                 with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
                     r.read()
+                if self.old:
+                    self.old.replaced(q)
                 return True
             except urllib.error.HTTPError as e:
                 body = e.read()
@@ -450,6 +519,9 @@ def main(argv=None) -> int:
     ap.add_argument("--popular", nargs="+", type=Path, metavar="LOG",
                     help="with --horizons: the web server's access logs, to do the most requested places first")
     ap.add_argument("--dry-run", action="store_true", help="only say what would be done")
+    ap.add_argument("--delete-old", action="store_true",
+                    help="with --horizons: delete a place's old horizons once its current one is there")
+    ap.add_argument("--min-free-gb", type=float, help="stop when the disk has less free (default terrain.min_free_gb)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     if not (a.horizons or a.regions or a.region_areas or a.tiles or a.fine or a.base or a.cesium):
@@ -463,9 +535,15 @@ def main(argv=None) -> int:
     listed, regs = places(a.only), regions(a.only)
     conf = ["--config", a.config] if a.config else []
     failed: list[str] = []
+    floor = t.get("min_free_gb") if a.min_free_gb is None else a.min_free_gb
+    disk = DiskFloor(cfg["data_dir"], floor)
+
+    def full() -> bool:
+        """Whether to stop here for want of disk (said once, below)."""
+        return not a.dry_run and disk.low()
 
     for p in listed:
-        if not (a.tiles or a.fine or a.base or a.cesium):
+        if not (a.tiles or a.fine or a.base or a.cesium) or full():
             break
         r = area_radius_km(cfg, p)
         log.info("=== %s (%.2f, %.2f; %.1f km)", p["name"], p["lat"], p["lon"], r)
@@ -482,28 +560,40 @@ def main(argv=None) -> int:
 
     if a.regions:
         for g in regs:
+            if full():
+                break
             log.info("=== %s (base level)", g["name"])
             if not run(["zemaneh_shamayim.terrain.terrain_base", *conf, "build", "--bbox", ",".join(f"{v:g}" for v in g["bbox"])], a.dry_run):
                 failed.append(f"{g['name']} (base level)")
 
-    if a.horizons:
+    if a.horizons and not full():
+        old = OldHorizons(cfg) if a.delete_old and not a.dry_run else None
         groups: list[tuple[str, list[dict[str, str]]]] = []
         if not a.only:
-            groups.append(("asked for before (the server's cache)", demand(Path(cfg["data_dir"]) / "horizons", cfg, a.popular)))
+            groups.append(("asked for before (the server's cache)", demand(Path(cfg["data_dir"]) / "horizons", cfg, a.popular,
+                                                                                 old.files if old else None)))
         groups.append(("the listed places' areas", [{"lat": f"{p['lat']:.5f}", "lon": f"{p['lon']:.5f}", "area": "auto"}
                                                     for p in listed]))
         if a.region_areas:
             for g in regs:
                 groups.append((f"{g['name']}'s official areas", region_area_queries(cfg, g["bbox"])))
         api = a.api or f"http://127.0.0.1:{cfg['api']['port']}"
-        w = Warmer(api, a.parallel or int(t["max_parallel"]), float(t.get("answer_within_s", 45.0)) + 30)
+        w = Warmer(api, a.parallel or int(t["max_parallel"]), float(t.get("answer_within_s", 45.0)) + 30, disk, old)
         for label, qs in groups:
             if a.dry_run:
                 log.info("%s: %d horizons (from %s)", label, len(qs), api)
                 continue
             if w.all(qs, label):
                 failed.append(f"{label}: some horizons")
+            if w.stopped:
+                break
+        if old:
+            log.info("%d old horizons deleted, %.1f GB", old.count, old.bytes / 1e9)
 
+    if full():
+        log.warning("=== stopped: less than %g GB free (--min-free-gb). What is done is kept; with more room, run this again "
+                    "for the rest", floor)
+        return 1
     if failed:
         log.info("=== some work failed: %s - run this again to retry it", "; ".join(failed))
         return 1

@@ -59,6 +59,16 @@ def main() -> int:
         check(not any(p.exists() for p in old), "with --delete they are gone")
         check(all(p.exists() for p in kept) and other.exists(), "the folders in use and other folders stay")
 
+        made_from = f"{kinds['merged tiles'][1]}-{kinds['fine chunks'][1]}"
+        maps, scenes = tmp / "terrain-tiles", tmp / "cesium-terrain"
+        gone = [make(maps, "v2-" + "0" * 10 + "-nofine"), make(maps, "v1-srtm-" + "0" * 10)]
+        check(cleanup.unused(cfg) == ([], []), "map tiles, their folder in use not there yet: left alone, and nothing else held up")
+        stay = [make(maps, f"v2-{made_from}"), make(maps, f"v1-{made_from}"), make(scenes, f"v1-{made_from}")]
+        gone.append(make(scenes, "v1-" + "0" * 10 + "-" + "1" * 10))
+        cleanup.main(["--config", str(path), "--delete"])
+        check(not any(p.exists() for p in gone) and all(p.exists() for p in stay),
+              "old map and 3D tiles go; those in use stay, with the format before, still read")
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         path = tmp / "config.json"
