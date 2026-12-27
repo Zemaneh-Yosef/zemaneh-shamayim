@@ -1020,3 +1020,8 @@ Roll out terrain support, then restart the combined air service with matching si
 then publish the site. The service response version and browser forecast and Netz keys
 follow AIR_VERSION. Roll back in reverse order. Browser cleanup may evict a previous version's forecasts.
 On rollback the prior client can download them again. Visible sunrise results also use a versioned key.
+
+The calculator reads AIR_VERSION from the dependency-free assets/js/astro/air-version.js.
+open-meteo-path.js re-exports it for existing callers. The VPS installer reads the new
+file first and uses the old declaration in open-meteo-path.js only for older archives
+without the new file. A malformed new file must fail before installation.

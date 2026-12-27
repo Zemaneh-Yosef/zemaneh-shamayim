@@ -12,7 +12,10 @@ URL='http://127.0.0.1:8793/v1/air?latitude=40.67820&longitude=-73.94420&sea=1'
 for f in "$NEW/tools/air-server/main.js" "$NEW/assets/js/astro/open-meteo-path.js" "$HERE/open-meteo-air.service" $H/public/runs.json /usr/local/bin/deno; do
   [ -e "$f" ] || { echo "Missing: $f"; exit 1; }
 done
-want=$(sed -n 's/^export const AIR_VERSION = \([0-9]*\);.*/\1/p' "$NEW/assets/js/astro/open-meteo-path.js")
+# Older archives declared the version in the provider. Only fall back if the module is absent.
+version_file="$NEW/assets/js/astro/air-version.js"
+[ -f "$version_file" ] || version_file="$NEW/assets/js/astro/open-meteo-path.js"
+want=$(sed -n 's/^export const AIR_VERSION = \([0-9]*\);.*/\1/p' "$version_file")
 [ -n "$want" ] || { echo "No AIR_VERSION in $NEW"; exit 1; }
 
 # the version it answers with, or nothing: the models are read into memory first, so it is given up to a minute

@@ -39,5 +39,32 @@ class AirTest(unittest.TestCase):
         self.assertEqual((levels[0]["p"], levels[0]["h"], levels[-1]["h"]), (900, 1002, 3000))
 
 
+class InstallerVersion(unittest.TestCase):
+    def test_version_preflight(self):
+        import subprocess
+        import tempfile
+        import shutil
+
+        installer = Path(__file__).resolve().parents[1] / "deploy/open-meteo/install-air.sh"
+        # Exercise only the read-only version check, never the service commands.
+        check = installer.read_text(encoding="utf8").split("\ndone\n", 1)[1].split("\n\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            astro = Path(tmp) / "assets/js/astro"
+            astro.mkdir(parents=True)
+            old = astro / "open-meteo-path.js"
+            new = astro / "air-version.js"
+
+            def probe():
+                return subprocess.run([shutil.which("bash"), "-c", 'NEW=.\n' + check + '\necho "$want"'],
+                                      cwd=tmp, capture_output=True, text=True)
+
+            old.write_text("export const AIR_VERSION = 4;")
+            self.assertEqual(probe().stdout.strip(), "4")
+            new.write_text("export const AIR_VERSION = 5;")
+            self.assertEqual(probe().stdout.strip(), "5")
+            new.write_text("// missing version")
+            self.assertNotEqual(probe().returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
