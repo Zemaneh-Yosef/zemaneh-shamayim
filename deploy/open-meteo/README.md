@@ -10,7 +10,7 @@ answer (its `assets/js/astro/open-meteo-server.js`).
 - `runs.py`: writes `runs.json`, by which the website knows the copy is up to date.
 - `open-meteo.service`: the API on that copy, on 127.0.0.1:8792. `open-meteo-archive.service`: past weather and haze,
   read from Open-Meteo's storage, on 8791.
-- `open-meteo-air.service`: a place's finished air in one answer, on 127.0.0.1:8793. Its code is the website's
+- `open-meteo-air.service` (`install-air.sh`): a place's finished air in one answer, on 127.0.0.1:8793. Its code is the website's
   (`tools/air-server`, with `assets/`), in /var/lib/open-meteo/air.
 - `nginx-*.conf`: their public address. Only our site and apps are answered, only what they ask for, with a limit an
   institution's shared address shouldn't reach (the numbers are in `nginx-limits.conf`). A new variable, model, app
@@ -39,5 +39,22 @@ Then add `include /etc/nginx/snippets/open-meteo.conf;` to the `server { }` bloc
 
     sudo nginx -t && sudo systemctl reload nginx
     curl -H 'Origin: https://royzmanim.com' https://hanetz.royzmanim.com/open-meteo/runs.json
+
+### The combined request (`open-meteo-air.service`)
+
+Its code is the website's, so installing it and updating it are the same steps, needed whenever the website's
+`AIR_VERSION` (`assets/js/astro/open-meteo-path.js`) changes. Until it is done the website puts the air together itself.
+Do it before the new website goes live, and visitors never notice: an answer of another version is left alone.
+
+In a checkout of the website, with the new version committed, pack the files it runs and copy them over with this folder:
+
+    git archive --prefix=air/ -o air.tar HEAD assets/js assets/libraries tools/air-server
+
+On the server (Deno in /usr/local/bin, and the steps above done):
+
+    tar xf air.tar && sudo bash /opt/zmanim-sky-server/deploy/open-meteo/install-air.sh air
+
+It checks that the files are there, swaps them in and asks for a place's air: `DONE: version N`. If the new version doesn't
+answer, the one before is put back by itself. To go back later, `install-air.sh /var/lib/open-meteo/air.old`.
 
 `journalctl -u open-meteo-refresh` lists every download, its size and how long after publication it came.
