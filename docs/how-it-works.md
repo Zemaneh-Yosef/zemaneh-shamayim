@@ -992,3 +992,29 @@ detailed levels out to ~300 km (what rises above the earth's curve: a Los Angele
 the coarse ones further, and every tile's parents: ~2,600 tiles for Los Angeles (all 174 a sunrise view there asked
 for), at about 0.3–2 s each (what the server log showed), so roughly 15–80 min, ~10–40 KB each. The 1″ tiles under
 the levels from 10 are fetched first, as a visit would. The server may be running meanwhile.
+
+## Air version 5
+
+The website asks for /v1/path-profiles?airVersion=5 (alongside the usual parameters)
+and checks airVersion before reading any event or ensemble. Unversioned requests retain v4.
+The query and server cache key distinguish the versions. Both consume the same raw model grids
+and climatology statistics. Build the columns at request time. No archive conversion or terrain rebuild.
+Keep the query string in CDN cache keys.
+
+* Lift surface pressure hydrostatically to the temperature sensor using its temperature.
+  Higher fixed levels start at ground pressure independently. Sunset and terrain adjustments
+  integrate only the remaining height differences. Ground filtering uses surface pressure.
+* The two forecast directions use the same solar centre altitude as the time estimate
+  (minus 0.833 degrees). The terrain server retains its existing sun_event.
+* Convert geopotential height H at the source latitude to geometric metres before blending
+  or comparing heights. With the calculator's normal gravity g and US76 radius R,
+  X = H times standard gravity / g and z = R X / (R - X).
+  GFS HGT includes model orography. Convert that reference before adding fixed AGL offsets.
+  Terrain observations and Open-Meteo elevation are already ground metres.
+  See https://open-meteo.com/en/docs/gem-api (pressure variables) and
+  https://www.nco.ncep.noaa.gov/pmb/products/gfs/gfs.t00z.pgrb2.0p25.f000.shtml (HGT).
+
+Roll out terrain support, then restart the combined air service with matching site modules,
+then publish the site. The service response version and browser forecast and Netz keys
+follow AIR_VERSION. Roll back in reverse order. Browser cleanup may evict a previous version's forecasts.
+On rollback the prior client can download them again. Visible sunrise results also use a versioned key.

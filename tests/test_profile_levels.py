@@ -41,7 +41,8 @@ def main():
     lv = prof["levels"]
     check(rising(lv), "heights rise and pressures fall: " + ", ".join(f"{x['h']} m {x['p']} hPa" for x in lv))
     check(not any(x["p"] == 950.0 for x in lv), "the 950 hPa level 2 m from the 100 m air is left out")
-    check(any(abs(x["h"] - 584.3) < 0.05 for x in lv), "the 100 m air is kept")
+    model_ground = 484.9  # 484.3 gpm at 31.6432 degrees, to the served decimetre
+    check(any(abs(x["h"] - (model_ground + 100)) < 0.05 for x in lv), "the 100 m air is kept")
     check(any(x["p"] == 925.0 for x in lv) and any(x["p"] == 900.0 for x in lv), "the levels above are kept")
     check(not any(x["p"] in (1000.0, 975.0) for x in lv), "levels under the ground stay out")
 
@@ -59,7 +60,7 @@ def main():
     print("a column without fixed-height levels (forecast without t80m / t100m):")
     f = {k: v for k, v in JERUSALEM_50KM.items() if k not in ("t80m", "t100m")}
     lv = build_profile(f, LEVELS_MB, 50.0, 31.6432, 35.719, 2.0)["levels"]
-    check(rising(lv) and lv[0]["h"] == 486.3 and any(x["p"] == 950.0 for x in lv), "2 m air, then 950 / 925 / 900 hPa")
+    check(rising(lv) and lv[0]["h"] == model_ground + 2 and any(x["p"] == 950.0 for x in lv), "2 m air, then 950 / 925 / 900 hPa")
     print("all profile-level checks passed")
 
 

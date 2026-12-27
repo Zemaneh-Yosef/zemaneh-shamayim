@@ -56,14 +56,17 @@ def main():
     plain = build_profile(f, levels_mb, 0, 31.77, 35.23)
     moved = build_profile(f, levels_mb, 0, 31.77, 35.23, ground_samples=[780.0] * 5, follow=FOLLOW)
     lp, lm = plain["levels"], moved["levels"]
-    check(moved["groundM"] == 780.0 and moved["modelGroundM"] == 583.0, "ground recorded")
-    check([round(b["h"] - a["h"], 1) for a, b in zip(lp[:3], lm[:3])] == [197.0] * 3,
+    # 583 geopotential metres at 31.77 degrees, in geometric metres to the API's decimetre.
+    model_m = 583.8
+    shift = round(780 - model_m, 1)
+    check(moved["groundM"] == 780.0 and moved["modelGroundM"] == model_m, "ground recorded")
+    check([round(b["h"] - a["h"], 1) for a, b in zip(lp[:3], lm[:3])] == [shift] * 3,
           f"2 m / 80 m / 100 m air moved up with the ground: {[lv['h'] for lv in lm[:3]]}")
     check([a["t"] for a in lp] == [b["t"] for b in lm], "temperatures kept")
     check(all(a["h"] < b["h"] for a, b in zip(lm, lm[1:])), "heights still increasing")
-    top = [lv for lv in lp if lv["h"] - 583 >= 2000]
+    top = [lv for lv in lp if lv["h"] - model_m >= 2000]
     check(top and all(lv in lm for lv in top), f"{len(top)} levels 2 km above the model ground untouched")
-    check(abs(lm[0]["p"] - lp[0]["p"] * math.exp(-G0 * 197 / (R_DRY * 280))) < 1.5,
+    check(abs(lm[0]["p"] - lp[0]["p"] * math.exp(-G0 * shift / (R_DRY * 280))) < 1.5,
           f"surface pressure on the real ground {lm[0]['p']} mb (model ground {lp[0]['p']})")
     check(hydrostatic_ok(lm[:-1]), "moved levels hydrostatic")
     check(lm[1]["t"] - lm[0]["t"] == 4.0, "the inversion travels with the ground")

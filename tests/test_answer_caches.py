@@ -49,8 +49,8 @@ def main():
     srv = serve.APIServer(("127.0.0.1", 0), H, 4)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-    def get(lat, **headers):
-        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/path-profiles?lat={lat}&lon=-74&from=2027-01-01&days=1"
+    def get(lat, version='', **headers):
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/path-profiles?lat={lat}&lon=-74&from=2027-01-01&days=1" + version
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
                 return r.status, r.read(), r.headers
@@ -73,6 +73,11 @@ def main():
                 check(str(max_age) in h["Cache-Control"], f"may be kept {max_age} s, by its source")
                 check(get(lat, **{"Accept-Encoding": "gzip", "If-None-Match": f'"{tag}-gzip"'})[0] == 304, "revalidated: 304")
             check(len(made) == 1, "computed once")
+        made.clear()
+        v5 = "&airVersion=5"
+        check(json.loads(get(lat, v5)[1])["airVersion"] == 5, "v5 is acknowledged")
+        check(get(lat)[1] == raw and get(lat, v5)[0] == 200 and len(made) == 1, "distinct cached answers")
+        check(get(lat, "&airVersion=6")[0] == 400, "unsupported version")
         kept = [v for _, v in H.profiles_cache.items.values()]
         check(all(not isinstance(x, (dict, list)) for v in kept for x in v), "no Python objects kept, only the bytes to send")
     finally:

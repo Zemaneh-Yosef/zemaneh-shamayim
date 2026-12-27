@@ -100,8 +100,8 @@ def main():
         p0 = e["profiles"][0]
         check(abs(p0["levels"][0]["t"] - (t2m_at(t) - 273.15)) < 0.02,
               f"2 m air interpolated to the sunrise time {e['timeUtc']}: {p0['levels'][0]['t']} C")
-        check(p0["levels"][0]["h"] == 582.0 and all(lv["p"] < p0["levels"][0]["p"] for lv in p0["levels"][1:]),
-              "on ERA5's ground (580 m), levels below it left out")
+        check(p0["levels"][0]["h"] == 582.8 and all(lv["p"] < p0["levels"][0]["p"] for lv in p0["levels"][1:]),
+              "2 m above ERA5 ground (580 gpm at the test latitude gives 580.8 m), levels below it left out")
         check(len(e["profiles"]) == len(cfg["api"]["distances_km"]), "every distance out to 400 km")
         check(body["events"][2]["date"] == "1995-02-01", "February from the older file layout")
 

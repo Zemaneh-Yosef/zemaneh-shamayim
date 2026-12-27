@@ -112,7 +112,7 @@ from zemaneh_shamayim.terrain import terrain_base
 from zemaneh_shamayim.terrain.server_terrain import ServerTerrain
 from zemaneh_shamayim.terrain import terrain_tiles
 from zemaneh_shamayim.terrain import cesium_terrain
-from zemaneh_shamayim.weather.climatology import ClimGrid, build_profile, clim_dir
+from zemaneh_shamayim.weather.climatology import AIR_VERSION, LEGACY_AIR_VERSION, ClimGrid, build_profile, clim_dir
 from zemaneh_shamayim.common import ROOT, Cycle, DiskFloor, destination, gfs_dir, load_config, load_npy, solar_date, sun_event, trim_memory, usable_cores, write_json_atomic
 
 log = logging.getLogger("serve")
@@ -325,12 +325,12 @@ class EnsembleStore:
 
 
 def ensemble_for(store: Store, ens: EnsembleStore | None, source: str, region: str, t: datetime, points,
-                 samples, follow: dict) -> dict | None:
+                 samples, follow: dict, air_version: int = AIR_VERSION) -> dict | None:
     """The `ensemble` of an event: every GEFS member's path for a forecast, or the representative variations
     of a climatology date (climatology.sigma_members); None when there is none for the whole path."""
     def build(f, levels, agl, dist, plat, plon, smp):
         kw = {"ground_samples": smp, "follow": follow} if smp is not None else {}
-        return build_profile(f, levels, dist, plat, plon, agl, **kw)
+        return build_profile(f, levels, dist, plat, plon, agl, air_version=air_version, **kw)
 
     if source == "forecast" and ens is not None and ens.members:
         out = []
@@ -389,7 +389,8 @@ class Ground:
 
 
 def path_profiles(store: Store, lat: float, lon: float, start, days: int, ground: Ground | None = None,
-                  ensemble: bool = False, ens: EnsembleStore | None = None, typical: bool = False) -> dict:
+                  ensemble: bool = False, ens: EnsembleStore | None = None, typical: bool = False,
+                  air_version: int = AIR_VERSION) -> dict:
     cfg = store.cfg
     region = store.region_for(lat, lon)
     if region is None:
@@ -400,7 +401,7 @@ def path_profiles(store: Store, lat: float, lon: float, start, days: int, ground
     max_km = float(follow.get("max_km", 150.0))
 
     def kw(g):
-        return {"ground_samples": g, "follow": follow} if g is not None else {}
+        return {"ground_samples": g, "follow": follow, "air_version": air_version}
     getters = {
         "forecast": lambda t, a, b, d, g: profile_at(store, region, t, a, b, d, **kw(g)),
         "climatology-gfs": lambda t, a, b, d, g: clim_profile_at(store, "gfs", region, t, a, b, d, **kw(g)),
@@ -437,7 +438,7 @@ def path_profiles(store: Store, lat: float, lon: float, start, days: int, ground
                          "timeUtc": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "azimuthDeg": round(az, 2), "profiles": profs}
                     if ensemble:
                         n = len(profs)                 # the path as far as the main source reaches
-                        en = ensemble_for(store, ens, src, region, t, points[:n], samples[:n], follow)
+                        en = ensemble_for(store, ens, src, region, t, points[:n], samples[:n], follow, air_version)
                         if en:
                             e["ensemble"] = en
                     events.append(e)
@@ -2014,6 +2015,10 @@ class Handler(BaseHTTPRequestHandler):
         return clim
 
     def get_path_profiles(self, path: str, q: dict) -> None:
+        version = q.get("airVersion", [str(LEGACY_AIR_VERSION)])
+        if version not in ([str(LEGACY_AIR_VERSION)], [str(AIR_VERSION)]):
+            return self.send_json(400, {"error": "unsupported airVersion"})
+        air_version = int(version[0])
         self.store.refresh()
         if self.store.cycle_id is None and not self.store.clim:
             return self.send_json(503, {"error": "no forecast or climatology data yet"})
@@ -2026,18 +2031,18 @@ class Handler(BaseHTTPRequestHandler):
         if want_ens and Handler.ensemble is not None:
             Handler.ensemble.refresh()
         typical = q.get("typical", [""])[0] in ("1", "true")
-        body, tag, cache_s = self.cached_profiles(round(lat, 4), round(lon, 4), start, days, ground, want_ens, typical)
+        body, tag, cache_s = self.cached_profiles(round(lat, 4), round(lon, 4), start, days, ground, want_ens, typical, air_version)
         gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
         return self.send_body(200, "application/json", body if gz else gzip.decompress(body), cache_s, ("weather",),
                               "gzip" if gz else None, etag_of=tag)
 
     def cached_profiles(self, lat: float, lon: float, start: date, days: int, ground, want_ens: bool,
-                        typical: bool) -> tuple[bytes, str, int]:
+                        typical: bool, air_version: int = LEGACY_AIR_VERSION) -> tuple[bytes, str, int]:
         """path_profiles() as (gzip-compressed JSON, the JSON's etag_tag, how many seconds it may be cached), from
         the cache when the same data answered the same question already. As Python objects a 120-day answer
         takes ~10 MB (with the ensemble ~80 MB); compressed, under 1 MB (~3 MB)."""
         ens_id = Handler.ensemble.cycle_id if (want_ens and Handler.ensemble is not None) else None
-        key = (lat, lon, start, days, want_ens, typical, ground is not None,
+        key = (air_version, lat, lon, start, days, want_ens, typical, ground is not None,
                self.store.cycle_id, ens_id, tuple(sorted((k, id(v)) for k, v in self.store.clim.items())))
         kept = Handler.profiles_cache.get(key)
         if kept is not None:
@@ -2048,7 +2053,9 @@ class Handler(BaseHTTPRequestHandler):
             raise HorizonPending(5.0, {}, "the server is busy computing other path profiles")
         try:
             body = path_profiles(self.store, lat, lon, start, days, ground,
-                                 ensemble=want_ens, ens=Handler.ensemble, typical=typical)
+                                 ensemble=want_ens, ens=Handler.ensemble, typical=typical, air_version=air_version)
+            if air_version == AIR_VERSION:
+                body["airVersion"] = air_version
         finally:
             Handler.profiles_slots.release()
         only_clim = body["events"] and all(e["source"] != "forecast" for e in body["events"])

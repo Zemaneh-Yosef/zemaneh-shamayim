@@ -37,6 +37,19 @@ import numpy as np
 from zemaneh_shamayim.common import Cycle, exclusive, field_names, load_npy, write_json_atomic
 
 G0, R_DRY = 9.80665, 287.05
+LEGACY_AIR_VERSION, AIR_VERSION = 4, 5
+GEOPOTENTIAL_RADIUS_M = 6356766.0  # US Standard Atmosphere 1976
+PA_PER_HPA = 100.0
+
+
+def geometric_height(h: float, lat: float) -> float:
+    """Inverse of the site's US76 potential with REF2023 normal gravity at the column."""
+    phi = math.radians(lat)
+    gravity = 9.780356 * (1 + 0.0052885 * math.sin(phi)**2 - 0.0000059 * math.sin(2 * phi)**2)
+    x = h * G0 / gravity
+    return x / (1 - x / GEOPOTENTIAL_RADIUS_M)
+
+
 DEPRESSION_M = -20.0                     # as terrain.DEPRESSION_M: below this the low ground is real
 NEAR_FIELD = re.compile(r"^t(\d+)m$")       # t80m: air temperature 80 m above the ground
 # A pressure level this close to the 2 m air or a fixed-height level (t80m, t100m) is left out of the column: it adds
@@ -147,11 +160,20 @@ def slot_weights(t: datetime, slot_hours: list[float]):
 # ---------------------------------------------------------------------------------------------
 def build_profile(f: dict, levels_mb: list[int], dist_km: float, lat: float, lon: float,
                   near_surface_agl: float = 2.0, ground_samples: list[float] | None = None,
-                  follow: dict | None = None) -> dict:
+                  follow: dict | None = None, *, air_version: int = AIR_VERSION) -> dict:
     """One column of the path. With ground_samples (elevations around the point, see real_ground) and
     `follow` (api.follow_terrain), its lower part is moved to stand on the real ground: see follow_terrain()."""
-    surface_h = f["orog"] + near_surface_agl
-    levels = [{"h": round(surface_h, 1), "t": round(f["t2m"] - 273.15, 2), "p": round(f["psfc"] / 100, 2)}]
+    # Model orography is surface HGT. Never convert DEM samples or the AGL offsets.
+    def height(h):
+        return geometric_height(h, lat) if air_version == AIR_VERSION else h
+
+    model_ground = height(f["orog"])
+    surface_h = model_ground + near_surface_agl
+    sensor_p = f["psfc"]
+    if air_version == AIR_VERSION:
+        # Use the actual sensor height, including the NCEP prior's sigma level.
+        sensor_p = f["psfc"] * math.exp(-G0 * near_surface_agl / (R_DRY * f["t2m"]))
+    levels = [{"h": round(surface_h, 1), "t": round(f["t2m"] - 273.15, 2), "p": round(sensor_p / PA_PER_HPA, 2)}]
     # fixed heights above the ground (t80m, t100m), when the source has them; their pressure is
     # hydrostatic from the surface pressure through the mean of the 2 m air and the level's
     near = []
@@ -160,14 +182,15 @@ def build_profile(f: dict, levels_mb: list[int], dist_km: float, lat: float, lon
         if m and temp is not None and math.isfinite(temp) and int(m.group(1)) > near_surface_agl:
             agl = int(m.group(1))
             p = f["psfc"] * math.exp(-G0 * agl / (R_DRY * (f["t2m"] + temp) / 2))
-            near.append({"h": round(f["orog"] + agl, 1), "t": round(temp - 273.15, 2), "p": round(p / 100, 2)})
+            near.append({"h": round(model_ground + agl, 1), "t": round(temp - 273.15, 2), "p": round(p / PA_PER_HPA, 2)})
     near.sort(key=lambda lv: lv["h"])
     levels += near
     for p in levels_mb:
         z, temp = f.get(f"z{p}"), f.get(f"t{p}")
         if z is None or temp is None or not (math.isfinite(z) and math.isfinite(temp)):
             continue
-        if p * 100 < f["psfc"] and z > surface_h + NEAR_LEVEL_GAP_M and all(abs(z - lv["h"]) > NEAR_LEVEL_GAP_M for lv in near):
+        z = height(z)
+        if p * PA_PER_HPA < f["psfc"] and z > surface_h + NEAR_LEVEL_GAP_M and all(abs(z - lv["h"]) > NEAR_LEVEL_GAP_M for lv in near):
             levels.append({"h": round(z, 1), "t": round(temp - 273.15, 2), "p": float(p)})
     levels.sort(key=lambda lv: lv["h"])
     # last guard: each level above the ground must be higher and at a lower pressure than the one kept below it
@@ -180,11 +203,11 @@ def build_profile(f: dict, levels_mb: list[int], dist_km: float, lat: float, lon
     prof = {"distanceKm": dist_km, "lat": round(lat, 4), "lon": round(lon, 4), "water": bool(water), "levels": levels}
     if water and "tsfc" in f and math.isfinite(f["tsfc"]):
         prof["skinC"] = round(f["tsfc"] - 273.15, 2)
-    ground_m = real_ground(ground_samples, f["orog"]) if ground_samples else None
+    ground_m = real_ground(ground_samples, model_ground) if ground_samples else None
     if ground_m is not None and follow and not water and math.isfinite(ground_m):
-        prof["levels"] = follow_terrain(levels, f["orog"], ground_m, float(follow.get("full_m", 500.0)),
+        prof["levels"] = follow_terrain(levels, model_ground, ground_m, float(follow.get("full_m", 500.0)),
                                         float(follow.get("fade_m", 2000.0)))
-        prof["modelGroundM"], prof["groundM"] = round(f["orog"], 1), round(ground_m, 1)
+        prof["modelGroundM"], prof["groundM"] = round(model_ground, 1), round(ground_m, 1)
     return prof
 
 
