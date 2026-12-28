@@ -551,6 +551,14 @@ class Warmer:
         log.warning("%s: still computing after many tries; skipped", url)
         return False
 
+    def current(self, q: dict[str, str]) -> bool:
+        """Whether q's current horizon is stored. A check that fails counts as no: one place never stops the run."""
+        try:
+            return current_horizon(self.local.horizons, self.local.index, self.local.cfg, q) is not None
+        except Exception as e:                             # noqa: BLE001
+            log.warning("couldn't check the stored horizon of %s: %s: %s", q, type(e).__name__, e)
+            return False
+
     def all(self, queries: list[dict[str, str]], label: str) -> int:
         if not queries:
             return 0
@@ -571,7 +579,7 @@ class Warmer:
                     i = queue.popleft()
                     q = queries[i]
                     submitted += 1
-                    if self.local and current_horizon(self.local.horizons, self.local.index, self.local.cfg, q):
+                    if self.local and self.current(q):
                         if self.old:
                             self.old.replaced(q)
                         queue.extendleft(after.get(i, ()))
@@ -591,7 +599,7 @@ class Warmer:
                     # A 200 can also be a provisional answer. Only count a
                     # resumed job as complete once its current file exists.
                     if ok and self.local:
-                        ok = current_horizon(self.local.horizons, self.local.index, self.local.cfg, queries[i]) is not None
+                        ok = self.current(queries[i])
                         if not ok:
                             log.warning("no current file after successful response in %s, item %d", label, i + 1)
                     if ok and self.old:

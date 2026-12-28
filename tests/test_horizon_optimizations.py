@@ -9,6 +9,7 @@ from unittest.mock import patch
 from test_kernel import Hills, np, terrain
 from zemaneh_shamayim.common import load_config
 from zemaneh_shamayim.server import prebuild, serve
+from zemaneh_shamayim.terrain import terrain_base
 
 
 class Optimizations(unittest.TestCase):
@@ -56,6 +57,29 @@ class Optimizations(unittest.TestCase):
         self.assertIsNone(server._solar_for_moon({**moon, "eye": 20}, None, None))
         server.cfg["max_candidates"] = 12
         self.assertIsNone(server._solar_for_moon(moon, None, None))
+
+    def test_moon_reuse_retries_failed_base(self):
+        self.cfg["terrain"]["base"]["enabled"] = True
+        server = serve.Horizons(self.cfg, worker=True)
+        server.tiles = Hills(self.root / "tiles", 36, np.int16)
+        q = {"lat": ["31.5"], "lon": ["35.5"], "radius_km": ["0.12"]}
+
+        def bases(p, **surface):
+            with patch.object(terrain_base, "surface_for", **surface) as made:
+                data, partial, _ = server._produce(p, {"terrain_s": 0, "search_from": None})
+            self.assertFalse(partial)
+            return [hz["base"]["reason"] for hz in json.loads(gzip.decompress(data))["points"]], made.call_count
+
+        sun, moon = server.params(q), server.params({**q, "moon": ["1"]})
+        failed, _ = bases(sun, side_effect=OSError("disk"))
+        self.assertTrue(all(r == "terrain unavailable: disk" for r in failed))
+        with patch.object(terrain, "_solar_points", side_effect=AssertionError("traced twice")):
+            retried, calls = bases(moon, return_value=None)
+        self.assertEqual((retried, calls), ([None] * len(failed), len(failed)))
+        for p in (sun, moon):
+            server._prepare(p)[0].unlink()
+        bases(sun, return_value=None)
+        self.assertEqual(bases(moon, return_value=None)[1], 0)          # a good base level is reused
 
     def test_component_keys(self):
         server = serve.Horizons(self.cfg, worker=True)
@@ -116,6 +140,16 @@ class Optimizations(unittest.TestCase):
             with self.assertLogs("prebuild", level="WARNING"):
                 self.assertEqual(w.all([{"lat": "1"}], "partial"), 1)
             self.assertEqual(w.done, 0)
+
+    def test_failed_check_does_not_stop_the_run(self):
+        w = prebuild.Warmer("http://localhost", 1, 30)
+        w.local = prebuild.OldHorizons(self.cfg)
+        # place 1: the check before fails, the one after works; place 2: the check after fails
+        with patch.object(prebuild, "current_horizon", side_effect=[OSError("x"), Path("a"), None, OSError("x"),
+                                                                    None, Path("c")]), \
+                patch.object(w, "one", return_value=True) as one, self.assertLogs("prebuild", level="WARNING"):
+            self.assertEqual(w.all([{"lat": "1"}, {"lat": "2"}, {"lat": "3"}], "errors"), 1)
+        self.assertEqual((one.call_count, w.done, w.failed), (3, 2, 1))
 
     def test_resume_and_deadline(self):
         w = prebuild.Warmer("http://localhost", 1, 30)
