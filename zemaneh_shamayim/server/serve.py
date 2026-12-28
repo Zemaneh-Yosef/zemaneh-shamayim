@@ -761,7 +761,7 @@ class Horizons:
              "grid_m": round(max(get("grid_m", 100.0), float(t["min_grid_m"])), 1),
              "eye": round(min(max(get("eye", float(t["eye_m"])), 0.0), 500.0), 2),
              "height": None if get("height", None) is None else round(get("height", None), 1),
-             "min_km": round(min(max(get("min_km", float(t["min_km"])), 0.03), 20.0), 3),
+             "min_km": round(min(max(get("min_km", float(t["min_km"])), 0.03), MAX_MIN_KM), 3),
              "max_km": float(t["max_km"])}
         if isinstance(q, AreaQuery):
             p["area_id"] = q.area["id"]
@@ -1545,6 +1545,12 @@ def _worker_build(task: int, p: dict, threads: int = 1) -> tuple[bytes, bool, fl
 def _worker_fine(box: tuple[float, float, float, float]) -> str | None:
     _WORKER.update(job=None, task=None)
     return _WORKER["horizons"].tiles.fine.version(*box)
+
+
+# The farthest min_km a client may ask for. A day's walk (40 mil, Pesachim 93b) is 38.4 km by Rav Chaim Na'eh's 48 cm amah
+# and 46.1 km by the Chazon Ish's 57.6: for the view (Rabbi Yehoshua Leib Diskin) that only mountains farther than that
+# are the horizon, and nearer ones are like a wall.
+MAX_MIN_KM = 46.1
 
 
 def areas_path(cfg: dict) -> Path:
