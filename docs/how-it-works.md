@@ -158,7 +158,7 @@ works for any place between 60°S and 60°N, inside your regions or not.
 | `grid_m` | 100 | vantage grid spacing (minimum `terrain.min_grid_m`, 50; widened until `terrain.max_candidates` spots fit); the Moon's horizon is taken over the same grid |
 | `eye` | 1.8 | eye above the ground, m: ChaiTables' "typical 1.8 m for observer height" (`hgtobs = 1.8` in its code) |
 | `height` | ground + eye | observer height above sea level (point mode only), e.g. a roof or upper floor |
-| `min_km` | 1 | terrain nearer than this is ignored (the observer's own building / hilltop) |
+| `min_km` | 1 | terrain nearer than this is ignored (the observer's own building / hilltop); at most 46.1. `38.4` gives the horizon of mountains more than a day's walk away only (40 mil at a 48 cm amah), nearer hills being disregarded |
 | `moon` | – | `1`: also return a `moon` horizon for visible moonrise / moonset (below) |
 | `borders` | 1 | `0`: with `area`, spots anywhere in the area's box count, not only those inside its outline ([Official areas](#official-areas-areaauto)) |
 | `stale` | – | `1`: a place being computed again after a new algorithm gets its older horizon meanwhile, instead of 503 ([below](#caching-slow-first-answers-and-worker-processes)) |
