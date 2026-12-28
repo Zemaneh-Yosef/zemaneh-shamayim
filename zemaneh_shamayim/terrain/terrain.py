@@ -1222,11 +1222,20 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
                                                    all_spots=all_spots, progress=progress, threads=threads, solar=solar)}
         if all_spots:
             params["allSpots"] = True
-    if base is not None and solar is None:
-        add_base(tiles, lat, lon, res["points"], base)
+    if base is not None:
+        # reused points have their base level, except where its terrain couldn't be read when they were made
+        add_base(tiles, lat, lon, res["points"] if solar is None else
+                 [hz for hz in res["points"] if base_failed(hz)], base)
     res["params"] = params
     res["seaTiles"] = sorted(tiles.sea_tiles.union(solar["seaTiles"]) if solar is not None else tiles.sea_tiles)
     return res
+
+
+BASE_FAILED = "terrain unavailable"      # a base level's reason when its terrain couldn't be read: another try may work
+
+
+def base_failed(hz: dict) -> bool:
+    return ((hz.get("base") or {}).get("reason") or "").startswith(BASE_FAILED)
 
 
 def add_base(tiles: Tiles, lat: float, lon: float, points: list, base: dict) -> None:
@@ -1249,7 +1258,7 @@ def add_base(tiles: Tiles, lat: float, lon: float, points: list, base: dict) -> 
                                                 base.get("store"), base.get("revs"))
             except (OSError, RuntimeError, ValueError) as e:  # never fail the visible horizon over the base:
                 log.warning("no base level at %.4f,%.4f: %s", plat, plon, e)   # the site keeps its last good one
-                reason = f"terrain unavailable: {e}"
+                reason = f"{BASE_FAILED}: {e}"
         terrain_base.annotate(hz, surf, s, none_reason=reason)
         if ov:
             hz["base"]["override"] = ov
