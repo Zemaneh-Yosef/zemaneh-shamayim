@@ -587,6 +587,29 @@ journalctl -fu zmanim-prebuild                # its progress
 sudo systemctl stop zmanim-prebuild           # what is done stays done: started again, it goes through the rest
 ```
 
+For a short first pass on the API host, run this as the service user with access to the logs.
+
+```sh
+deploy/prebuild.sh --horizons --listed-first --minutes 60 --parallel 3 \
+  --popular /var/log/nginx/access.log /var/log/nginx/access.log.1 --min-visitors 2
+deploy/prebuild.sh --horizons --resume --parallel 3
+```
+
+The first pass warms the listed communities, then cached places seen from at least two distinct addresses.
+The second command covers the remaining historical demand. Both use the local configuration and API.
+On a four-worker API, three concurrent requests leave room for live traffic. This does not reserve a CPU core.
+
+* `--minutes` starts its timer after cache discovery. It implies `--resume` and stops dispatching new horizons
+  when the budget expires. In-flight requests finish, including retries. A clean pause exits successfully.
+  Repeat to continue. A failed job or a disk stop still exits with an error.
+* `--resume` skips local files that match today's API key. Use the same checkout, config and data directory
+  as the running API. A provisional response without a current file counts as a failure. Remote `--api`
+  runs cannot use these two options.
+* A normal demand scan indexes request parameters in `<data_dir>/horizons/prebuild.sqlite`. Subsequent scans
+  still enumerate actual files and resolve current boundaries. This disposable index can be rebuilt from
+  the gzip files. Dry runs do not write it. When both solar and lunar area queries are queued together,
+  solar runs first so lunar processing can reuse its completed solar profiles.
+
 * **Where**: the *demand*, every horizon in the API's cache (`<data_dir>/horizons`), so the places visitors
   actually asked for, anywhere; the *places*, `deploy/prebuild-places.txt`, the main communities, for a first
   visitor there; the *regions*, `deploy/prebuild-regions.txt`, whole regions (Israel).

@@ -58,6 +58,7 @@ import urllib.request
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -77,6 +78,11 @@ ALGO_VERSION = 8                    # 2: alternates; 3: floorM; 4: ranges past h
                                     # 7: alternates every 0.05 of k
                                     # 8: vantage spots lowest for any refraction, from one place; observers
                                     # inside the official outline; ground models before surface ones
+
+# For changes confined to one component, invalidate only the affected files.
+# Version 1 is the original algorithm-8 representation, omitted from keys and JSON.
+AREA_VERSION = 1
+MOON_VERSION = 1
 
 DRY_TOLERANCE_M = 3.0              # allow small elevation errors near the water surface
 
@@ -612,7 +618,7 @@ def _compiled(tiles) -> "tuple | None":
 
 
 def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: float = 0.0,
-            alternates: bool = False, refine: bool = False):
+            alternates: bool = False, refine: bool = False, compact: bool = False):
     """For each azimuth: (best angle proxy [rad], its distance [m], its terrain height [m]). With alternates,
     also a fourth item: for each azimuth the [(distance, height), ...] of the points that are highest under
     the coefficients of K_ALTERNATES but are not the main one (usually none), and a fifth: the lowest terrain
@@ -625,7 +631,7 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
         out = kernel.angles(raw, lat, lon, h_obs, az, ds, floor=floor, reff=REFF, sea_offset=offset, fine=fine,
                             fine_deg=dem_layers.FINE_CHUNK_DEG, kalt=K_ALTERNATES if alternates else (),
                             kref=K_REFINE if alternates else (), refine=refine, peaks=REFINE_PEAKS,
-                            samples=REFINE_SAMPLES, reach=REFINE_REACH)
+                            samples=REFINE_SAMPLES, reach=REFINE_REACH, compact=compact)
         if out is not None:
             return out if alternates else out[:3]
     best_a, best_d, best_h = np.empty(len(az)), np.empty(len(az)), np.empty(len(az))
@@ -733,19 +739,57 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
     return best_a, best_d, best_h
 
 
+class _Profile(NamedTuple):
+    """Rounded crest pairs in azimuth order. first indexes each main crest."""
+    az: list
+    d: np.ndarray
+    h: np.ndarray
+    first: np.ndarray
+    lows: np.ndarray
+
+    def entries(self):
+        out = []
+        for i, start in enumerate(self.first):
+            end = self.first[i + 1] if i + 1 < len(self.az) else len(self.d)
+            q = {"azimuthDeg": self.az[i], "distanceKm": float(self.d[start]),
+                 "heightM": float(self.h[start]), "floorM": round(float(self.lows[i]), 1)}
+            if end > start + 1:
+                q["alternates"] = [[float(self.d[k]), float(self.h[k])] for k in range(start + 1, end)]
+            out.append(q)
+        return out
+
+
+def _profile(angles, az):
+    _, dist, hgt, first, lows = angles
+    if isinstance(first, list):  # NumPy fallback returns lists of alternate pairs
+        alts = first
+        first = np.cumsum([0] + [1 + len(a) for a in alts[:-1]])
+        dist, hgt = np.array([pt for d, h, a in zip(dist, hgt, alts) for pt in ((d, h), *a)]).T
+    # Selection uses the same decimal rounding as the wire format. np.round
+    # differs at half steps, enough to change the winner of a close tie.
+    d = np.array([round(x / 1000, 3) for x in dist.tolist()])
+    h = np.array([round(x, 1) for x in hgt.tolist()])
+    return _Profile(az, d, h, first, lows)
+
+
 def horizon_for_point(tiles: Tiles, lat: float, lon: float, *, eye: float = EYE_M, height: float | None = None,
                       min_km: float = 1.0, max_km: float = 150.0, az_step: float = 0.1,
                       sides=("sunrise", "sunset"), az_ranges: dict | None = None,
-                      floor: float | None = None) -> dict:
+                      floor: float | None = None, _sampling=None) -> dict:
     raw = tiles.ground(lat, lon)
     floor = surface_floor(raw) if floor is None else floor
     ground = max(raw, floor)
     h_obs = height if height is not None else ground + eye
-    ds = steps_for(tiles, min_km, max_km, fine=True)
+    ds = _sampling[0] if _sampling else steps_for(tiles, min_km, max_km, fine=True)
     out = {"lat": round(lat, 6), "lon": round(lon, 6), "ground": round(ground, 1), "height": round(h_obs, 1),
            "groundM": round(raw, 1)}
     ranges = az_ranges or azimuth_ranges(lat)
     for side in sides:
+        if _sampling:
+            az, rounded = _sampling[1][side]
+            angles = _angles(tiles, lat, lon, h_obs, az, ds, floor=floor, alternates=True, refine=True, compact=True)
+            out[side] = _profile(angles, rounded)
+            continue
         lo, hi = ranges[side]
         az = np.arange(lo, hi + 1e-9, az_step)
         _, dist, hgt, alts, lows = _angles(tiles, lat, lon, h_obs, az, ds, floor=floor, alternates=True, refine=True)
@@ -918,7 +962,8 @@ def lowest_spots(horizons: list[dict], side: str) -> dict[int, list[float]]:
     B leans s/R * cos(azimuth - B) towards the azimuth, and the Sun stands that much higher there (as in
     moon_horizon)."""
     lat0, lon0 = horizons[0]["lat"], horizons[0]["lon"]
-    az = [q["azimuthDeg"] for q in horizons[0][side]]              # the same azimuths for every spot
+    ref = horizons[0][side]
+    az = ref.az if isinstance(ref, _Profile) else [q["azimuthDeg"] for q in ref]              # the same azimuths for every spot
     north, east = np.cos(np.radians(az)), np.sin(np.radians(az))
     curve = np.array([(1 - k) / (2 * R_EARTH) for k in (K_SELECT, *K_REFINE)])[:, None]
     low = np.full((len(curve), len(az)), np.inf)
@@ -927,10 +972,12 @@ def lowest_spots(horizons: list[dict], side: str) -> dict[int, list[float]]:
         entries = hz[side]
         lean = (math.radians(hz["lat"] - lat0) * north
                 + math.radians((hz["lon"] - lon0 + 180) % 360 - 180) * math.cos(math.radians(lat0)) * east)
-        at = [j for j, q in enumerate(entries) for _ in range(1 + len(q.get("alternates", ())))]
-        d, h = np.array([pt for q in entries for pt in ((q["distanceKm"], q["heightM"]), *q.get("alternates", ()))]).T
+        if isinstance(entries, _Profile):
+            d, h, first = entries.d, entries.h, entries.first
+        else:
+            first = np.cumsum([0] + [1 + len(q.get("alternates", ())) for q in entries[:-1]])
+            d, h = np.array([pt for q in entries for pt in ((q["distanceKm"], q["heightM"]), *q.get("alternates", ()))]).T
         d = d * 1000
-        first = np.flatnonzero(np.diff(at, prepend=-1))            # where each azimuth's points start
         ang = np.maximum.reduceat((h - hz["height"]) / d - d * curve, first, axis=1) - lean
         lower = ang < low
         low[lower], who[lower] = ang[lower], i
@@ -940,7 +987,7 @@ def lowest_spots(horizons: list[dict], side: str) -> dict[int, list[float]]:
 def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0, *, bbox=None, polygons=None,
                    grid_m: float = 100.0, eye: float = EYE_M, min_km: float = 1.0, max_km: float = 150.0,
                    max_candidates: int | None = None, moon: bool = False, moon_percentile: float = 90.0,
-                   all_spots: bool = False, progress=None, threads: int = 1) -> dict:
+                   all_spots: bool = False, progress=None, threads: int = 1, solar=None) -> dict:
     """Spots within radius_km of (lat, lon), or inside bbox (south, west, north, east), whose horizon is
     the lowest in some sunrise / sunset direction for some refraction (lowest_spots), each with its full horizon
     (every direction of the area's ranges, uncut) and the azimuths where it is the lowest (wins): the client
@@ -985,18 +1032,45 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
             log.warning("no dry spot inside the area's outline around %.4f, %.4f: its whole box searched", lat, lon)
             return vantage_search(tiles, lat, lon, radius_km, bbox=bbox, grid_m=grid_m, eye=eye, min_km=min_km,
                                   max_km=max_km, max_candidates=max_candidates, moon=moon,
-                                  moon_percentile=moon_percentile, all_spots=all_spots, progress=progress, threads=threads)
+                                  moon_percentile=moon_percentile, all_spots=all_spots, progress=progress,
+                                  threads=threads, solar=solar)
         grid, graw = [(lat, lon)], np.array([tiles.ground(lat, lon)])
         cands, raw = grid, graw
+    # Only the observer grid is needed again when adding lunar profiles to a
+    # complete solar result from the same terrain and algorithm.
+    if solar is None:
+        points = _solar_points(tiles, lat, cands, raw, floor, eye, min_km, max_km, observers,
+                               all_spots, progress, threads)
+    else:
+        points = solar["points"]
+    out = {"candidates": len(cands), "gridM": round(grid_m, 1), "peaks": len(peaks), "mosaicKm": MOSAIC_KM,
+           "fullHorizons": True, "points": points}
+    if moon:
+        if not grid:  # a narrow area may have only DEM samples
+            grid, graw = peaks, praw
+        out["moon"] = moon_horizon(tiles, lat, lon, grid, np.maximum(graw, floor) + eye, floor=floor,
+                                   min_km=min_km, max_km=max_km, percentile=moon_percentile)
+    return out
+
+
+def _solar_points(tiles, lat, cands, raw, floor, eye, min_km, max_km, observers, all_spots, progress, threads):
     grounds = np.maximum(raw, floor)
     ds_coarse = steps_for(tiles, min_km, max_km, fine=False)
     # the area's earliest sunrise / latest sunset is over its lowest horizon: widen where even that hides the Sun
     ranges = sun_azimuth_ranges(lat, angle_deg_fn(tiles, cands, grounds + eye, ds_coarse, floor))
 
+    sampling = None
+    if not all_spots:
+        directions = {}
+        for side, (lo, hi) in ranges.items():
+            az = np.arange(lo, hi + 1e-9, 0.1)
+            directions[side] = az, [round(float(a) % 360, 2) for a in az]
+        sampling = steps_for(tiles, min_km, max_km, fine=True), directions
+
     def trace(spot):
         with SEARCH_GATE:
             return horizon_for_point(tiles, spot[0], spot[1], eye=eye, min_km=min_km, max_km=max_km,
-                                     az_ranges=ranges, floor=floor)
+                                     az_ranges=ranges, floor=floor, _sampling=sampling)
 
     pool = ThreadPoolExecutor(min(threads, len(cands))) if threads > 1 and _compiled(tiles) else None
     full = []
@@ -1017,19 +1091,15 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
     points = []
     for p in (range(len(full)) if all_spots else wins):
         hz = full[p]
+        if sampling:
+            for side in ranges:
+                hz[side] = hz[side].entries()
         if observers is not None:  # coordinate rounding can move a point across the boundary
             hz["lat"], hz["lon"] = cands[p]
         hz["wins"] = wins.get(p, {})
         points.append(hz)
     points.sort(key=lambda q: -sum(((b - a) % 360) for r in q["wins"].values() for a, b in r))
-    out = {"candidates": len(cands), "gridM": round(grid_m, 1), "peaks": len(peaks), "mosaicKm": MOSAIC_KM,
-           "fullHorizons": True, "points": points}
-    if moon:
-        if not grid:  # a narrow area may have only DEM samples
-            grid, graw = peaks, praw
-        out["moon"] = moon_horizon(tiles, lat, lon, grid, np.maximum(graw, floor) + eye, floor=floor,
-                                   min_km=min_km, max_km=max_km, percentile=moon_percentile)
-    return out
+    return points
 
 
 def _offsets(lat0: float, lon0: float, spots):
@@ -1112,7 +1182,7 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
                 bbox=None, polygons=None, grid_m: float = 100.0, eye: float = EYE_M, height: float | None = None,
                 min_km: float = 1.0, max_km: float = 150.0, max_candidates: int | None = None,
                 moon: bool = False, moon_percentile: float = 90.0, base: dict | None = None,
-                all_spots: bool = False, progress=None, threads: int = 1) -> dict:
+                all_spots: bool = False, progress=None, threads: int = 1, solar=None) -> dict:
     """What the API returns: the exact point, or the vantage winners within radius_km of it or inside
     bbox (south, west, north, east; lat / lon then default to the box centre). With moon, also the
     moonrise / moonset sides (vantage mode: the spots at moon_percentile of horizon height).
@@ -1130,6 +1200,8 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
         params["moon"] = True
         params["moonPercentile"] = moon_percentile
     tiles = sea.view(tiles, lat, lon)                 # heights counted from the measured sea, where there is one
+    if solar is not None and (not moon or all_spots or (radius_km <= 0 and bbox is None)):
+        raise ValueError("solar reuse requires a Moon area request")
     if radius_km <= 0 and bbox is None:
         fl = surface_floor(tiles.ground(lat, lon))
         h_obs = height if height is not None else max(tiles.ground(lat, lon), fl) + eye
@@ -1147,13 +1219,13 @@ def horizon_set(tiles: Tiles, lat: float | None = None, lon: float | None = None
                                                    grid_m=grid_m, eye=eye,
                                                    min_km=min_km, max_km=max_km, max_candidates=max_candidates,
                                                    moon=moon, moon_percentile=moon_percentile,
-                                                   all_spots=all_spots, progress=progress, threads=threads)}
+                                                   all_spots=all_spots, progress=progress, threads=threads, solar=solar)}
         if all_spots:
             params["allSpots"] = True
-    if base is not None:
+    if base is not None and solar is None:
         add_base(tiles, lat, lon, res["points"], base)
     res["params"] = params
-    res["seaTiles"] = sorted(tiles.sea_tiles)
+    res["seaTiles"] = sorted(tiles.sea_tiles.union(solar["seaTiles"]) if solar is not None else tiles.sea_tiles)
     return res
 
 

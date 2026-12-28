@@ -105,6 +105,10 @@ def api_part(tmp: Path):
         failed = prebuild.Warmer(api, 2, 600).all(qs, "again")
         after = {f.name: f.stat().st_mtime_ns for f in hdir.glob("*.json.gz") if f.name != "broken.json.gz"}
         check(failed == 0 and after == before, "asked for again, each is the same cache entry (nothing new computed)")
+        resume = prebuild.Warmer(api, 2, 600)
+        resume.local = prebuild.OldHorizons(cfg)
+        check(resume.all(qs, "resume") == 0 and resume.skipped == len(qs) and resume.done == 0,
+              "resume recognizes all current files, including both area boundaries, without HTTP")
         delete_old_part(api, cfg, hdir, before)
     finally:
         srv.shutdown()

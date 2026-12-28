@@ -52,6 +52,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -59,6 +60,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 from zemaneh_shamayim.areas import areas
@@ -248,7 +250,63 @@ def read_params(f: Path) -> dict:
     return stored_params(end["params"], (end.get("terrain") or {}).get("algo", 1))
 
 
-def cached_queries(horizons_dir: Path, cfg: dict, index):
+class DemandIndex:
+    """Disposable metadata only. The directory listing and current API keys remain authoritative."""
+    def __init__(self, folder):
+        self.db = None
+        self.hits = 0
+        self.pending = []
+        try:
+            self.db = sqlite3.connect(folder / "prebuild.sqlite", timeout=1)
+            self.db.execute("CREATE TABLE IF NOT EXISTS params_v1 "
+                            "(name TEXT PRIMARY KEY, stamp TEXT, params TEXT)")
+        except sqlite3.Error as exc:
+            self.disable(exc)
+
+    def disable(self, exc):
+        log.warning("ignoring prebuild index: %s", exc)
+        if self.db:
+            self.db.close()
+            self.db = None
+
+    def read(self, path):
+        if not self.db:
+            return read_params(path)
+        st = path.stat()
+        stamp = f"{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_size}"
+        try:
+            row = self.db.execute("SELECT params FROM params_v1 WHERE name=? AND stamp=?",
+                                  (path.name, stamp)).fetchone()
+            if row:
+                params = json.loads(row[0])
+                self.hits += 1
+                return params
+        except (sqlite3.Error, ValueError) as exc:
+            self.disable(exc)
+            return read_params(path)
+        params = read_params(path)
+        self.pending.append((path.name, stamp, json.dumps(params)))
+        if len(self.pending) >= 128:
+            self.flush()
+        return params
+
+    def flush(self):
+        if self.db and self.pending:
+            try:
+                with self.db:
+                    self.db.executemany("INSERT OR REPLACE INTO params_v1 VALUES (?,?,?)", self.pending)
+            except sqlite3.Error as exc:
+                self.disable(exc)
+            self.pending.clear()
+
+    def close(self):
+        self.flush()
+        if self.db:
+            self.db.close()
+        log.info("%d unchanged horizon headers reused", self.hits)
+
+
+def cached_queries(horizons_dir: Path, cfg: dict, index, manifest=None):
     """(file, its params, the query that asks for it again) for every horizon in the server's cache, in the files'
     order. The query is None for an area that is no longer in the index. Unreadable files are left out, and counted
     in the log, as is the progress: it takes minutes."""
@@ -259,9 +317,9 @@ def cached_queries(horizons_dir: Path, cfg: dict, index):
     for n, f in enumerate(files, 1):
         progress.step(n - 1)
         try:
-            p = read_params(f)
+            p = manifest.read(f) if manifest else read_params(f)
             q = requery(p, cfg, index)
-        except (OSError, ValueError, KeyError, TypeError) as e:
+        except (OSError, EOFError, ValueError, KeyError, TypeError) as e:
             bad += 1
             if bad <= 3:                                  # the reason, for the first few
                 log.info("couldn't read %s: %s: %s", f.name, type(e).__name__, e)
@@ -334,13 +392,13 @@ def query_key(query: dict[str, str]) -> str:
 
 
 def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None,
-           files: dict[str, list[Path]] | None = None) -> list[dict[str, str]]:
+           files: dict[str, list[Path]] | None = None, *, manifest=None, min_visitors=0) -> list[dict[str, str]]:
     """Every horizon in the server's cache, as the query that asks for it again (one per distinct query: the same
     place under an old and a new key is asked for once). With access logs, the places the most visitors asked
     for come first (visitors); the others follow in the files' order. files: filled with each query's files (by query_key)."""
     index = area_index(cfg)
     seen, out, keys, gone = set(), [], [], 0
-    for f, p, q in cached_queries(horizons_dir, cfg, index):
+    for f, p, q in cached_queries(horizons_dir, cfg, index, manifest):
         if q is None:
             gone += 1
             continue
@@ -359,7 +417,9 @@ def demand(horizons_dir: Path, cfg: dict, logs: list[Path] | None = None,
         order = sorted(range(len(out)), key=lambda i: -count.get(keys[i], 0))   # stable: ties keep their order
         log.info("%d of these are in the access logs: they go first, the most visitors first",
                  sum(1 for k in keys if k in count))
-        out = [out[i] for i in order]
+        out = [out[i] for i in order if count.get(keys[i], 0) >= min_visitors]
+        if min_visitors:
+            log.info("%d places with at least %d visitors", len(out), min_visitors)
     return out
 
 
@@ -433,6 +493,19 @@ def area_radius_km(cfg: dict, place: dict) -> float:
     return max(place["radius_km"], round(far, 1))
 
 
+def solar_first(queries):
+    """Dispatch paired area requests in two steps without blocking unrelated work."""
+    sun = {query_key(q): i for i, q in enumerate(queries) if "moon" not in q}
+    after = {}
+    for i, q in enumerate(queries):
+        if q.get("moon") == "1" and any(k in q for k in ("area", "radius_km", "bbox")):
+            parent = sun.get(query_key({k: v for k, v in q.items() if k != "moon"}))
+            if parent is not None:
+                after.setdefault(parent, []).append(i)
+    children = {i for group in after.values() for i in group}
+    return deque(i for i in range(len(queries)) if i not in children), after
+
+
 class Warmer:
     """Asks the running API for horizons, `parallel` at a time, until each is in its cache: a 503 "computing"
     is asked again when it says (retryAfterS), as the website does."""
@@ -442,7 +515,10 @@ class Warmer:
         self.disk, self.old = disk, old
         self.stopped = False                               # the disk is too full (disk): nothing more is asked for
         self.api, self.parallel, self.timeout_s = api.rstrip("/"), parallel, timeout_s
-        self.lock = threading.Lock()
+        self.deadline = None
+        self.paused = False
+        self.local = None
+        self.skipped = 0
         self.done = self.failed = 0
         self.every_s = 30.0
 
@@ -457,8 +533,6 @@ class Warmer:
                 req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip"})
                 with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
                     r.read()
-                if self.old:
-                    self.old.replaced(q)
                 return True
             except urllib.error.HTTPError as e:
                 body = e.read()
@@ -483,24 +557,57 @@ class Warmer:
         n = len(queries)
         log.info("%s: %d horizons, %d at a time", label, n, self.parallel)
         progress = Progress("horizons", n, self.every_s)
+        # Check current keys on the producer thread. Keep at most parallel
+        # requests in flight, including pending 503 retries, and drain on pause.
+        queue, after = solar_first(queries)
+        submitted = finished = failures = 0
         with concurrent.futures.ThreadPoolExecutor(self.parallel) as pool:
-            futures = [pool.submit(self.one, q) for q in queries]
-            while True:                      # a line every few seconds even while nothing has finished yet
-                finished = sum(f.done() for f in futures)
-                progress.step(finished, f"; {self.failed} failed" if self.failed else "")
-                if finished == n:
+            running = {}
+            while True:
+                while queue and len(running) < self.parallel and not self.stopped:
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                        self.paused = True
+                        break
+                    i = queue.popleft()
+                    q = queries[i]
+                    submitted += 1
+                    if self.local and current_horizon(self.local.horizons, self.local.index, self.local.cfg, q):
+                        if self.old:
+                            self.old.replaced(q)
+                        queue.extendleft(after.get(i, ()))
+                        self.skipped += 1
+                        finished += 1
+                        progress.step(finished, f"; {self.skipped} current so far")
+                        continue
+                    running[pool.submit(self.one, q)] = i
+                if not running:
                     break
-                concurrent.futures.wait(futures, timeout=min(self.every_s, 5.0),
-                                        return_when=concurrent.futures.ALL_COMPLETED)
-            for f in futures:
-                ok = f.result()
-                with self.lock:
+                ready, _ = concurrent.futures.wait(
+                    running, timeout=self.every_s, return_when=concurrent.futures.FIRST_COMPLETED)
+                for f in ready:
+                    i = running.pop(f)
+                    queue.extendleft(after.get(i, ()))
+                    ok = f.result()
+                    # A 200 can also be a provisional answer. Only count a
+                    # resumed job as complete once its current file exists.
+                    if ok and self.local:
+                        ok = current_horizon(self.local.horizons, self.local.index, self.local.cfg, queries[i]) is not None
+                        if not ok:
+                            log.warning("no current file after successful response in %s, item %d", label, i + 1)
+                    if ok and self.old:
+                        self.old.replaced(queries[i])
                     self.done += ok
                     self.failed += not ok
-        return sum(1 for f in futures if not f.result())
+                    failures += not ok
+                    finished += 1
+                progress.step(finished, f"; {failures} failed" if failures else "")
+        if self.stopped:
+            failures += n - submitted
+            self.failed += n - submitted
+        if self.paused:
+            log.info("time budget reached, %d remaining in %s", n - submitted, label)
+        return failures
 
-
-# ─── Main ──────────────────────────────────────────────────────────────────────
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -522,7 +629,21 @@ def main(argv=None) -> int:
     ap.add_argument("--delete-old", action="store_true",
                     help="with --horizons: delete a place's old horizons once its current one is there")
     ap.add_argument("--min-free-gb", type=float, help="stop when the disk has less free (default terrain.min_free_gb)")
+    ap.add_argument("--min-visitors", type=int, default=0, help="minimum distinct visitors in --popular logs for demand")
+    ap.add_argument("--minutes", type=float, help="soft horizon dispatch budget, resume from local cache on rerun")
+    ap.add_argument("--resume", action="store_true", help="skip verified current local horizons without HTTP")
+    ap.add_argument("--listed-first", action="store_true", help="warm the named communities ahead of historical demand")
     a = ap.parse_args(argv)
+    if a.min_visitors < 0 or (a.min_visitors and not a.popular):
+        ap.error("--min-visitors requires --popular and a nonnegative count")
+    if a.minutes is not None:
+        if not math.isfinite(a.minutes) or a.minutes <= 0:
+            ap.error("--minutes must be positive and finite")
+        a.resume = True
+    if a.resume and a.api:
+        ap.error("--resume and --minutes require the local API and its cache")
+    if a.parallel is not None and a.parallel < 1:
+        ap.error("--parallel must be positive")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     if not (a.horizons or a.regions or a.region_areas or a.tiles or a.fine or a.base or a.cesium):
         a.horizons = a.regions = True                     # what a deploy needs
@@ -566,27 +687,43 @@ def main(argv=None) -> int:
             if not run(["zemaneh_shamayim.terrain.terrain_base", *conf, "build", "--bbox", ",".join(f"{v:g}" for v in g["bbox"])], a.dry_run):
                 failed.append(f"{g['name']} (base level)")
 
+    paused = False
     if a.horizons and not full():
         old = OldHorizons(cfg) if a.delete_old and not a.dry_run else None
         groups: list[tuple[str, list[dict[str, str]]]] = []
         if not a.only:
-            groups.append(("asked for before (the server's cache)", demand(Path(cfg["data_dir"]) / "horizons", cfg, a.popular,
-                                                                                 old.files if old else None)))
+            folder = Path(cfg["data_dir"]) / "horizons"
+            manifest = DemandIndex(folder) if not a.dry_run and folder.is_dir() else None
+            try:
+                qs = demand(folder, cfg, a.popular, old.files if old else None,
+                            manifest=manifest, min_visitors=a.min_visitors)
+            finally:
+                if manifest:
+                    manifest.close()
+            groups.append(("asked for before (the server's cache)", qs))
         groups.append(("the listed places' areas", [{"lat": f"{p['lat']:.5f}", "lon": f"{p['lon']:.5f}", "area": "auto"}
                                                     for p in listed]))
+        if a.listed_first:
+            groups.reverse()
         if a.region_areas:
             for g in regs:
                 groups.append((f"{g['name']}'s official areas", region_area_queries(cfg, g["bbox"])))
         api = a.api or f"http://127.0.0.1:{cfg['api']['port']}"
         w = Warmer(api, a.parallel or int(t["max_parallel"]), float(t.get("answer_within_s", 45.0)) + 30, disk, old)
+        if a.resume and not a.dry_run:
+            w.local = old or OldHorizons(cfg)
+        if a.minutes:
+            w.deadline = time.monotonic() + 60 * a.minutes
         for label, qs in groups:
             if a.dry_run:
                 log.info("%s: %d horizons (from %s)", label, len(qs), api)
                 continue
             if w.all(qs, label):
                 failed.append(f"{label}: some horizons")
-            if w.stopped:
+            if w.stopped or w.paused:
                 break
+        paused = w.paused
+        log.info("%d current, %d warmed, %d failed", w.skipped, w.done, w.failed)
         if old:
             log.info("%d old horizons deleted, %.1f GB", old.count, old.bytes / 1e9)
 
@@ -597,7 +734,10 @@ def main(argv=None) -> int:
     if failed:
         log.info("=== some work failed: %s - run this again to retry it", "; ".join(failed))
         return 1
-    log.info("=== done")
+    if paused:
+        log.info("=== paused, repeat this command to resume")
+    else:
+        log.info("=== done")
     return 0
 
 

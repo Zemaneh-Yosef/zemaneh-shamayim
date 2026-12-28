@@ -915,13 +915,26 @@ class Horizons:
             return self.dem
         return f"{self.dem}.{hashlib.sha1(json.dumps(revs, sort_keys=True).encode()).hexdigest()[:8]}"
 
+    def _components(self, p: dict) -> dict:
+        """Keep the disk key, terrain-version and result metadata in sync."""
+        versions = {}
+        if p["bbox"] or p["radius_km"]:
+            if terrain.AREA_VERSION != 1:
+                versions["areaAlgo"] = terrain.AREA_VERSION
+            # Historical default. A different grid budget can change solar winners.
+            if int(self.cfg["max_candidates"]) != 1200:
+                versions["maxCandidates"] = int(self.cfg["max_candidates"])
+        if p.get("moon") and terrain.MOON_VERSION != 1:
+            versions["moonAlgo"] = terrain.MOON_VERSION
+        return versions
+
     def terrain_version(self, q: dict, max_bbox_km: float | None = None) -> dict:
         """/v1/terrain-version: what a horizon with this query would be made from, without computing it.
         A stored horizon whose terrain.fine.version, terrain.layers or terrain.algo (absent: 1) differs is out
         of date. "datum": the vertical datum the layered terrain's heights are in."""
         p = self.params(q, max_bbox_km)
         return {"fine": self.fine_version_soon(p), "layers": self.layers_version(p), "algo": terrain.ALGO_VERSION,
-                "base": terrain_base.signature(self.base),
+                "base": terrain_base.signature(self.base), **self._components(p),
                 **({"boundary": p["boundary"]} if "boundary" in p else {}),
                 **({"datum": "EGM2008"} if self.dem else {}),      # the merged tiles' vertical datum
                 **({"sea": self.sea} if self.sea else {})}         # heights count from this measured sea level
@@ -1203,6 +1216,7 @@ class Horizons:
     def _file(self, p: dict, layers_v: str | None, fine_v: str | None, algo: int) -> Path:
         """Where the horizon with these params is stored, as computed by the algorithm's version `algo`."""
         key_src = key_params_of(p, algo)
+        key_src.update(self._components(p))
         if layers_v:
             key_src["dem"] = layers_v
         if fine_v:
@@ -1319,6 +1333,21 @@ class Horizons:
         # built during it
         return body, partial, time.monotonic() - job["search_from"] - (job["terrain_s"] - job["search_terrain_s"])
 
+    def _solar_for_moon(self, p, layers_v, fine_v):
+        """Use only a complete current file. The terrain envelope is the same for both requests."""
+        if not p.get("moon") or not (p["bbox"] or p["radius_km"]):
+            return None
+        sun = {k: v for k, v in p.items() if k not in ("moon", "moon_percentile")}
+        path = self._file(sun, layers_v, fine_v, terrain.ALGO_VERSION)
+        try:
+            result = json.loads(gzip.decompress(path.read_bytes()))
+            if (isinstance(result, dict) and result.get("mode") == "vantage" and result.get("fullHorizons")
+                    and result.get("points") and "seaTiles" in result):
+                return result
+        except (OSError, EOFError, ValueError):
+            pass  # absent, concurrently replaced or unreadable
+        return None
+
     def _build(self, p: dict, f: Path, layers_v, fine_v, partial: bool, job: dict) -> tuple[bytes, bool]:
         """(the answer, partial). Partial: terrain it needed couldn't be built, so it is not stored."""
         with self.slots:
@@ -1327,13 +1356,15 @@ class Horizons:
             job["search_from"], job["search_terrain_s"] = time.monotonic(), job["terrain_s"]
             if job.get("on_search"):
                 job["on_search"]()
+            solar = None if partial else self._solar_for_moon(p, layers_v, fine_v)
             res = terrain.horizon_set(self.tiles, p["lat"], p["lon"], radius_km=p["radius_km"], bbox=p["bbox"],
                                       polygons=p.get("polygons"), grid_m=p["grid_m"] or 100.0,
                                       eye=p["eye"], height=p["height"],
                                       min_km=p["min_km"], max_km=p["max_km"],
                                       max_candidates=int(self.cfg["max_candidates"]),
                                       moon=p.get("moon", False), moon_percentile=p.get("moon_percentile", 90.0),
-                                      base=self.st.base_arg(), threads=job.get("threads", 1))
+                                      base=self.st.base_arg(), threads=job.get("threads", 1),
+                                      **({"solar": solar} if solar is not None else {}))
             if layers_v and self.tiles.failed_layers(layer_tiles(p)):
                 partial, layers_v = True, f"{layers_v}-partial"
             if layers_v:
@@ -1344,6 +1375,7 @@ class Horizons:
             if terrain.ALGO_VERSION != 1:
                 res.setdefault("terrain", {})["algo"] = terrain.ALGO_VERSION
             res.setdefault("terrain", {})["base"] = terrain_base.signature(self.base)
+            res["terrain"].update(self._components(p))
             if "area_id" in p:
                 res["params"]["areaId"] = p["area_id"]
             if "boundary" in p:

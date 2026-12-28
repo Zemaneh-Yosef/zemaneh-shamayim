@@ -118,14 +118,13 @@ fn above_sea(h: f64, offset: f64) -> f64 {
 
 /// terrain._heights_on for one point: the fine data within its reach, else the 1" tiles, no lower than the floor.
 fn height(t: &Terrain, p: &Params, lat: f64, lon: f64, d: f64) -> Result<f64, Missing> {
-    let lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
+    // Preserve the addition and subtraction (and their rounding) in the common case.
+    let shifted = lon + 180.0;
+    let lon = if (0.0..360.0).contains(&shifted) { shifted } else { shifted.rem_euclid(360.0) } - 180.0;
     let (ti, tj) = (lat.floor(), lon.floor());
     let e = t.find(COARSE, ti as i32, tj as i32)?;
-    let side = e.n as f64 - 1.0;
-    let mut h = match bilinear(e, (ti + 1.0 - lat) * side, (lon - tj) * side) {
-        Some(v) => above_sea(v, p.sea_offset),
-        None => 0.0,
-    };
+    // Keep tile discovery and missing-tile errors in their original order.
+    // Defer the coarse interpolation until we know the fine sample has a hole.
     if d <= p.fine_within_m {
         let k0 = (lat / p.fine_deg + 1e-9).floor();
         let k1 = (lon / p.fine_deg + 1e-9).floor();
@@ -135,10 +134,15 @@ fn height(t: &Terrain, p: &Params, lat: f64, lon: f64, d: f64) -> Result<f64, Mi
         if let Some(v) = bilinear(e, r, c) {
             let v = above_sea(v, p.sea_offset);
             if v.is_finite() {
-                h = v;
+                return Ok(if v < p.floor { p.floor } else { v });
             }
         }
     }
+    let side = e.n as f64 - 1.0;
+    let h = match bilinear(e, (ti + 1.0 - lat) * side, (lon - tj) * side) {
+        Some(v) => above_sea(v, p.sea_offset),
+        None => 0.0,
+    };
     Ok(if h < p.floor { p.floor } else { h })
 }
 
@@ -160,15 +164,48 @@ fn highest(rise: &[f64], d: &[f64], coef: f64) -> (usize, f64) {
 struct Ray {
     h: Vec<f64>,
     rise: Vec<f64>,
+    maxima: Vec<f64>,
     near_d: Vec<f64>,
     near_h: Vec<f64>,
     near_rise: Vec<f64>,
 }
 
+const BLOCK: usize = 32;
+
 impl Ray {
+    // The same fixed samples are searched for many curvature coefficients. For ordered
+    // distances and nonnegative curvature, max(rise) - first_distance * coef bounds
+    // every angle in a block. Equality cannot displace an earlier winner.
+    fn index(&mut self) {
+        self.maxima.clear();
+        self.maxima.extend(self.rise.chunks(BLOCK).map(|block| {
+            block.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        }));
+    }
+
+    fn coarse(&self, ds: &[f64], coef: f64) -> (usize, f64) {
+        if self.maxima.is_empty() || coef < 0.0 {
+            return highest(&self.rise, ds, coef);
+        }
+        let (mut at, mut best) = (0, f64::NEG_INFINITY);
+        for (b, &top) in self.maxima.iter().enumerate() {
+            let start = b * BLOCK;
+            if top - ds[start] * coef <= best {
+                continue;
+            }
+            let end = (start + BLOCK).min(ds.len());
+            let (i, v) = highest(&self.rise[start..end], &ds[start..end], coef);
+            if v > best {
+                at = start + i;
+                best = v;
+            }
+        }
+        (at, best)
+    }
+
     /// (angle, distance, height) of the highest point under this curvature term, coarse and refined.
     fn pick(&self, ds: &[f64], coef: f64) -> (f64, f64, f64) {
-        let (k, mut val) = highest(&self.rise, ds, coef);
+        let (k, mut val) = self.coarse(ds, coef);
         let (mut d, mut h) = (ds[k], self.h[k]);
         if !self.near_d.is_empty() {
             let (k, v) = highest(&self.near_rise, &self.near_d, coef);
@@ -214,7 +251,8 @@ impl Ray {
 
 /// The distances to sample finely: windows around the highest local maxima under standard refraction, and around
 /// each of kref's highest steps.
-fn windows(rise: &[f64], ds: &[f64], p: &Params, kref: &[f64], peak: &mut Vec<f64>, centres: &mut Vec<usize>, out: &mut Vec<f64>) {
+fn windows(ray: &mut Ray, ds: &[f64], p: &Params, kref: &[f64], peak: &mut Vec<f64>, centres: &mut Vec<usize>) {
+    let rise = &ray.rise;
     let n = ds.len();
     let ang = |s: usize| rise[s] - ds[s] / (2.0 * p.reff);
     peak.clear();
@@ -224,21 +262,27 @@ fn windows(rise: &[f64], ds: &[f64], p: &Params, kref: &[f64], peak: &mut Vec<f6
         peak.push(if top { v } else { f64::NEG_INFINITY });
     }
     centres.clear();
-    for _ in 0..(p.peaks as usize).min(n) {
-        let mut best = None;
-        for s in 0..n {
-            if !centres.contains(&s) && best.map_or(true, |b: usize| peak[s] > peak[b]) {
-                best = Some(s);
+    // Stable top peaks, including the first non-peaks if fewer than requested.
+    let limit = (p.peaks as usize).min(n);
+    for s in 0..n {
+        if centres.len() == limit {
+            if limit == 0 || peak[s] <= peak[centres[limit - 1]] {
+                continue;
             }
+            centres.pop();
         }
-        centres.extend(best);
+        let mut pos = centres.len();
+        while pos > 0 && peak[s] > peak[centres[pos - 1]] {
+            pos -= 1;
+        }
+        centres.insert(pos, s);
     }
     for k in kref {
-        centres.push(highest(rise, ds, (1.0 - k) / (2.0 * R_EARTH)).0);
+        centres.push(ray.coarse(ds, (1.0 - k) / (2.0 * R_EARTH)).0);
     }
     centres.sort_unstable();
     centres.dedup();
-    out.clear();
+    let out = &mut ray.near_d;
     let samples = p.samples as usize;
     let step = 1.0 / (samples as f64 - 1.0);
     for &c in centres.iter() {
@@ -269,6 +313,7 @@ fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f
     let (sp1, cp1) = (p1.sin(), p1.cos());
     let along: Vec<(f64, f64)> = ds.iter().map(|d| (d / R_EARTH).sin_cos()).collect();
     let mut ray = Ray::default();
+    let ordered = ds.windows(2).all(|pair| pair[0] <= pair[1]);
     let (mut peak, mut centres) = (Vec::new(), Vec::new());
     let mut found = vec![(0.0, 0.0); kalt.len()];
     for a in from..az.len() {
@@ -291,11 +336,14 @@ fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f
                 Err(m) => return (a, Some(m)),
             }
         }
+        if ordered && !kalt.is_empty() {
+            ray.index();
+        }
         ray.near_d.clear();
         ray.near_h.clear();
         ray.near_rise.clear();
         if p.refine != 0 && n >= 3 {
-            windows(&ray.rise, ds, p, kref, &mut peak, &mut centres, &mut ray.near_d);
+            windows(&mut ray, ds, p, kref, &mut peak, &mut centres);
             for i in 0..ray.near_d.len() {
                 let d = ray.near_d[i];
                 let (sd, cd) = (d / R_EARTH).sin_cos();
@@ -333,7 +381,11 @@ fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f
             far = far.max(d);
         }
         out.alt_n[a] = count as i32;
-        out.low[a] = ds.iter().zip(&ray.h).filter(|(d, _)| **d <= far).fold(f64::INFINITY, |low, (_, &h)| low.min(h));
+        out.low[a] = if ordered {
+            ray.h[..ds.partition_point(|&d| d <= far)].iter().copied().fold(f64::INFINITY, f64::min)
+        } else {
+            ds.iter().zip(&ray.h).filter(|(d, _)| **d <= far).fold(f64::INFINITY, |low, (_, &h)| low.min(h))
+        };
     }
     (az.len(), None)
 }
@@ -391,4 +443,24 @@ pub unsafe extern "C" fn kernel_angles(
         from_raw_parts_mut(need, 3).copy_from_slice(&[m.kind, m.k0, m.k1]);
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_search_matches_first_maximum() {
+        for n in [1, 31, 32, 33, 65, 1203] {
+            let ds: Vec<_> = (0..n).map(|i| 1000.0 + i as f64 * 15.0).collect();
+            let mut ray = Ray::default();
+            for seed in 0..16 {
+                ray.rise = (0..n).map(|i| ((i * seed + i / 13 * seed) % 31) as f64 / 1000.0).collect();
+                ray.index();
+                for coef in [-1e-8, 0.0, 1e-8, 1e-7, 1e-4] {
+                    assert_eq!(ray.coarse(&ds, coef), highest(&ray.rise, &ds, coef));
+                }
+            }
+        }
+    }
 }
