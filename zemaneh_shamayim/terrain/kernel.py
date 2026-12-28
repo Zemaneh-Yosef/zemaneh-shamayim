@@ -70,7 +70,7 @@ def _ptr(a: np.ndarray, kind=C.c_double):
 
 
 def angles(tiles, lat: float, lon: float, h_obs: float, az, ds, *, floor: float, reff: float, sea_offset: float,
-           fine, fine_deg: float, kalt, kref, refine: bool, peaks: int, samples: int, reach: int):
+           fine, fine_deg: float, kalt, kref, refine: bool, peaks: int, samples: int, reach: int, compact: bool = False):
     """(best angle, distance, height, alternates, lowest heights) as terrain._angles gives them, from the terrain in
     `tiles` (a terrain.Tiles) and `fine` (its FineTiles or None). None where this can't compute them (an array of
     a type it doesn't read)."""
@@ -109,5 +109,21 @@ def angles(tiles, lat: float, lon: float, h_obs: float, az, ds, *, floor: float,
         table[len(held)] = _Tile(kind, k0, k1, 0 if a is None else a.shape[0], 0 if a is None else _DTYPES[a.dtype],
                                  None if a is None else a.ctypes.data)
         held.append(a)
+    if compact:
+        # Pack each main crest followed by its alternatives. Don't retain the
+        # worst-case (azimuths x coefficients) scratch arrays across observers.
+        first = np.arange(na) + np.cumsum(alt_n) - alt_n
+        count = int(alt_n.sum())
+        if not count:
+            return best_a, best_d, best_h, first, low
+        d, h = np.empty(na + count), np.empty(na + count)
+        d[first], h[first] = best_d, best_h
+        rows = np.repeat(np.arange(na), alt_n)
+        col = np.arange(count) - (first[rows] - rows)
+        dest = first[rows] + col + 1
+        d[dest], h[dest] = alt_d[rows, col], alt_h[rows, col]
+        return best_a, d, h, first, low
+    if not nk:
+        return best_a, best_d, best_h, [], low
     alts = [[(float(alt_d[r, k]), float(alt_h[r, k])) for k in range(alt_n[r])] for r in range(na)]
     return best_a, best_d, best_h, alts, low
