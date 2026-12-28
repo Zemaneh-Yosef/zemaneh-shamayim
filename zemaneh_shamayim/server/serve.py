@@ -756,12 +756,14 @@ class Horizons:
             lat, lon = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
         if lat is None or lon is None or not (-60 <= lat <= 60 and -180 <= lon <= 180):
             raise ValueError("lat/lon (or bbox) missing or outside SRTM coverage (60S..60N)")
+        near = (float(t["day_walk_km"]) if q.get("min_km", [""])[0] == "day" else      # terrain.day_walk_km, by name
+                get("min_km", float(t["min_km"])))
         p = {"lat": round(lat, 5), "lon": round(lon, 5), "bbox": bbox,
              "radius_km": round(min(max(get("radius_km", 0.0), 0.0), float(t["max_radius_km"])), 3),
              "grid_m": round(max(get("grid_m", 100.0), float(t["min_grid_m"])), 1),
              "eye": round(min(max(get("eye", float(t["eye_m"])), 0.0), 500.0), 2),
              "height": None if get("height", None) is None else round(get("height", None), 1),
-             "min_km": round(min(max(get("min_km", float(t["min_km"])), 0.03), MAX_MIN_KM), 3),
+             "min_km": round(min(max(near, 0.03), MAX_MIN_KM), 3),
              "max_km": float(t["max_km"])}
         if isinstance(q, AreaQuery):
             p["area_id"] = q.area["id"]
@@ -1581,7 +1583,7 @@ def _worker_fine(box: tuple[float, float, float, float]) -> str | None:
 
 # The farthest min_km a client may ask for. A day's walk (40 mil, Pesachim 93b) is 38.4 km by Rav Chaim Na'eh's 48 cm amah
 # and 46.1 km by the Chazon Ish's 57.6: for the view (Rabbi Yehoshua Leib Diskin) that only mountains farther than that
-# are the horizon, and nearer ones are like a wall.
+# are the horizon, and nearer ones are like a wall. min_km=day asks for the server's own measure, terrain.day_walk_km.
 MAX_MIN_KM = 46.1
 
 

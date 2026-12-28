@@ -7,12 +7,13 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from zemaneh_shamayim import common  # noqa: E402
 from zemaneh_shamayim.server import serve  # noqa: E402
 from zemaneh_shamayim.terrain import terrain  # noqa: E402
 
 
 class Horizons:
-    cfg = {"max_radius_km": 3, "min_grid_m": 50, "eye_m": 1.8, "min_km": 1, "max_km": 150}
+    cfg = {"max_radius_km": 3, "min_grid_m": 50, "eye_m": 1.8, "min_km": 1, "day_walk_km": 38.4, "max_km": 150}
 
 
 def params(**q):
@@ -39,6 +40,20 @@ class DayWalk(unittest.TestCase):
         self.assertEqual(params(min_km=38.4)["min_km"], 38.4)
         self.assertEqual(params(min_km=500)["min_km"], serve.MAX_MIN_KM)
         self.assertEqual(params()["min_km"], 1)
+
+    def test_day_by_name(self):
+        self.assertEqual(params(min_km="day"), params(min_km=38.4))          # one stored answer, however it is asked for
+        old = Horizons.cfg
+        try:
+            Horizons.cfg = {**old, "day_walk_km": 46.1}
+            self.assertEqual(params(min_km="day")["min_km"], 46.1)
+            Horizons.cfg = {**old, "day_walk_km": 90}
+            self.assertEqual(params(min_km="day")["min_km"], serve.MAX_MIN_KM)
+        finally:
+            Horizons.cfg = old
+        self.assertEqual(common.DEFAULT_CONFIG["terrain"]["day_walk_km"], 38.4)
+        with self.assertRaises(ValueError):
+            params(min_km="week")
 
     def test_nearer_ridge_disregarded(self):
         for min_km, want in ((1.0, 20), (38.4, 60)):

@@ -81,6 +81,8 @@ DEFAULT_CONFIG = {
         "tiles_url": "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz",
         "eye_m": 1.8,             # eye above the ground when no height is given (terrain.EYE_M: ChaiTables' 1.8 m)
         "min_km": 1.0,            # terrain nearer than this is the observer's own surroundings
+        "day_walk_km": 38.4,      # what min_km=day means: 40 mil, by Rav Chaim Na'eh's 48 cm amah (the Chazon Ish's
+                                  # 57.6 cm: 46.1, the most allowed)
         "max_km": 150.0,
         "sea_level": "",          # measured sea-height grid (terrain/sea.py), relative to data_dir; "": sea is 0
         "max_radius_km": 3.0,     # largest vantage radius (or bbox centre-to-corner) a request may ask for

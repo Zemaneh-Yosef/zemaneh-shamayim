@@ -60,6 +60,7 @@
     "tiles_url": "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{ns}/{name}.hgt.gz",
     "eye_m": 1.8,
     "min_km": 1.0,
+    "day_walk_km": 38.4,
     "max_km": 150.0,
     "sea_level": "",
     "max_radius_km": 3.0,
