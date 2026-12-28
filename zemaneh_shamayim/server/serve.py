@@ -1552,16 +1552,30 @@ def areas_path(cfg: dict) -> Path:
     return Path(cfg.get("areas", {}).get("file") or Path(cfg["data_dir"]) / "areas.sqlite")
 
 
+def halachic_path(cfg: dict) -> Path:
+    """areas.halachic_file, else <data_dir>/halachic-towns.sqlite (written by areas/import_outlines.py; optional)."""
+    return Path(cfg.get("areas", {}).get("halachic_file") or Path(cfg["data_dir"]) / "halachic-towns.sqlite")
+
+
+_halachic: dict[Path, areas.AreaIndex] = {}
+
+
+def halachic_index(cfg: dict) -> areas.AreaIndex:
+    path = halachic_path(cfg)
+    return _halachic.setdefault(path, areas.AreaIndex(path))
+
+
 def area_rule(q: dict) -> str | None:
-    """The area= parameter: "city" (auto, city, 1, true), "finest", or None (no area asked for)."""
+    """The area= parameter: "city" (auto, city, 1, true), "finest", "ibur" (the halachic town), or None (no area
+    asked for)."""
     v = q.get("area", [""])[0]
     if v in ("auto", "city", "1", "true"):
         return "city"
-    if v == "finest":
-        return "finest"
+    if v in ("finest", "ibur"):
+        return v
     if v in ("", "0", "false"):
         return None
-    raise ValueError("area must be auto, city or finest")
+    raise ValueError("area must be auto, city, finest or ibur")
 
 
 def query_lat_lon(q: dict) -> tuple[float, float]:
@@ -1606,6 +1620,12 @@ def beyond_max_lat(cfg: dict, q: dict) -> float | None:
 
 
 def find_area(index: areas.AreaIndex, cfg: dict, lat: float, lon: float, rule: str) -> dict | None:
+    """The point's area by rule. "ibur": its halachic town where one was imported, else as "city"."""
+    if rule == "ibur":
+        town = halachic_index(cfg).find(lat, lon)
+        if town is not None:
+            return town
+        rule = "city"
     return index.find(lat, lon, rule, float(cfg.get("areas", {}).get("city_radius_km", areas.CITY_RADIUS_KM)))
 
 
@@ -1637,7 +1657,10 @@ def resolve_area(index: areas.AreaIndex, cfg: dict, q: dict):
                                                 f"over terrain.max_area_radius_km ({cap:g}); used the request "
                                                 f"as given"}, None
     run = AreaQuery(a, q)
-    return run, {"area": areas.public(a, want_outline(q))}, cap
+    extra = {"area": areas.public(a, want_outline(q))}
+    if area_rule(q) == "ibur" and a["kind"] != areas.HALACHIC_KIND:
+        extra["areaNote"] = "no halachic town outline here; the official area"
+    return run, extra, cap
 
 
 def want_outline(q: dict) -> bool:
