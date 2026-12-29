@@ -6,6 +6,7 @@
 //! call stops and names it; Python loads (or builds) it and calls again from that azimuth.
 
 use std::cell::Cell;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const VERSION: u32 = 1;
 const R_EARTH: f64 = 6371008.8;
@@ -146,6 +147,81 @@ fn height(t: &Terrain, p: &Params, lat: f64, lon: f64, d: f64) -> Result<f64, Mi
     Ok(if h < p.floor { p.floor } else { h })
 }
 
+#[inline]
+fn destination(sp1: f64, cp1: f64, l1: f64, sa: f64, ca: f64, sd: f64, cd: f64) -> (f64, f64) {
+    let (lat, delta) = displacement(sp1, cp1, sa, ca, sd, cd);
+    (lat, (l1 + delta) / DEG)
+}
+
+#[inline]
+fn displacement(sp1: f64, cp1: f64, sa: f64, ca: f64, sd: f64, cd: f64) -> (f64, f64) {
+    let sp2 = sp1 * cd + cp1 * sd * ca;
+    let lat = sp2.clamp(-1.0, 1.0).asin() / DEG;
+    (lat, (sa * sd * cp1).atan2(cd - sp1 * sp2))
+}
+
+fn same_grid(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+// A grid row shares the latitude and longitude displacement of each sample.
+// The observer longitude is added in radians at the original rounding point.
+// No terrain, tile pointers, observer heights or results are retained.
+struct Row {
+    latitude: f64,
+    az: Vec<f64>,
+    ds: Vec<f64>,
+    rays: Vec<OnceLock<Vec<(f64, f64)>>>,
+}
+
+fn shared_row(latitude: f64, az: &[f64], ds: &[f64]) -> Option<Arc<Row>> {
+    static ROWS: Mutex<Vec<Arc<Row>>> = Mutex::new(Vec::new());
+    if az.len() > 4096 || ds.len() > 8192 ||
+        !(100_000..=1_500_000).contains(&(az.len() * ds.len())) {
+        return None;
+    }
+    let mut rows = ROWS.lock().unwrap();
+    if let Some(row) = rows.iter().find(|r| r.latitude.to_bits() == latitude.to_bits()
+        && same_grid(&r.az, az) && same_grid(&r.ds, ds)) {
+        return Some(row.clone());
+    }
+    // Two sides for each of two successive latitudes. Compute lazily outside the lock.
+    if rows.len() == 4 { rows.remove(0); }
+    let row = Arc::new(Row {
+        latitude, az: az.to_vec(), ds: ds.to_vec(),
+        rays: (0..az.len()).map(|_| OnceLock::new()).collect(),
+    });
+    rows.push(row.clone());
+    Some(row)
+}
+
+// A refinement window depends only on the step grid and its centre.
+struct Windows {
+    ds: Vec<f64>,
+    reach: usize,
+    samples: usize,
+    centres: Vec<OnceLock<Vec<(f64, f64, f64)>>>,
+}
+
+fn shared_windows(ds: &[f64], p: &Params) -> Option<Arc<Windows>> {
+    static TABLE: Mutex<Option<Arc<Windows>>> = Mutex::new(None);
+    if p.refine == 0 || p.samples != 81 || ds.len() > 4096 { return None; }
+    let mut table = TABLE.lock().unwrap();
+    let reach = p.reach as usize;
+    let samples = p.samples as usize;
+    if let Some(w) = table.as_ref() {
+        if w.reach == reach && w.samples == samples && same_grid(ds, &w.ds) {
+            return Some(w.clone());
+        }
+    }
+    let w = Arc::new(Windows {
+        ds: ds.to_vec(), reach, samples,
+        centres: (0..ds.len()).map(|_| OnceLock::new()).collect(),
+    });
+    *table = Some(w.clone());
+    Some(w)
+}
+
 /// The index of the first largest value of rise - d * coef, and that value.
 fn highest(rise: &[f64], d: &[f64], coef: f64) -> (usize, f64) {
     let (mut best, mut at) = (f64::NEG_INFINITY, 0);
@@ -251,20 +327,20 @@ impl Ray {
 
 /// The distances to sample finely: windows around the highest local maxima under standard refraction, and around
 /// each of kref's highest steps.
-fn windows(ray: &mut Ray, ds: &[f64], p: &Params, kref: &[f64], peak: &mut Vec<f64>, centres: &mut Vec<usize>) {
+fn windows(ray: &Ray, ds: &[f64], p: &Params, kref: &[f64], peak: &mut Vec<f64>, centres: &mut Vec<usize>) {
     let rise = &ray.rise;
     let n = ds.len();
     let ang = |s: usize| rise[s] - ds[s] / (2.0 * p.reff);
     peak.clear();
-    for s in 0..n {
-        let v = ang(s);
-        let top = s == 0 || s == n - 1 || (v >= ang(s - 1) && v >= ang(s + 1));
-        peak.push(if top { v } else { f64::NEG_INFINITY });
-    }
     centres.clear();
     // Stable top peaks, including the first non-peaks if fewer than requested.
     let limit = (p.peaks as usize).min(n);
+    let (mut prev, mut curr) = (0.0, ang(0));
     for s in 0..n {
+        let next = if s + 1 < n { ang(s + 1) } else { 0.0 };
+        let top = s == 0 || s == n - 1 || (curr >= prev && curr >= next);
+        peak.push(if top { curr } else { f64::NEG_INFINITY });
+        (prev, curr) = (curr, next);
         if centres.len() == limit {
             if limit == 0 || peak[s] <= peak[centres[limit - 1]] {
                 continue;
@@ -282,17 +358,20 @@ fn windows(ray: &mut Ray, ds: &[f64], p: &Params, kref: &[f64], peak: &mut Vec<f
     }
     centres.sort_unstable();
     centres.dedup();
-    let out = &mut ray.near_d;
+}
+
+// Distances and their trigonometric terms are invariant across azimuths and observers.
+fn refinement(ds: &[f64], c: usize, p: &Params) -> impl Iterator<Item = (f64, f64, f64)> {
+    let lo = ds[c.saturating_sub(p.reach as usize)];
+    let hi = ds[(c + p.reach as usize).min(ds.len() - 1)];
     let samples = p.samples as usize;
     let step = 1.0 / (samples as f64 - 1.0);
-    for &c in centres.iter() {
-        let lo = ds[c.saturating_sub(p.reach as usize)];
-        let hi = ds[(c + p.reach as usize).min(n - 1)];
-        for t in 0..samples {
-            let f = if t + 1 == samples { 1.0 } else { t as f64 * step };
-            out.push(lo + (hi - lo) * f);
-        }
-    }
+    (0..samples).map(move |i| {
+        let f = if i + 1 == samples { 1.0 } else { i as f64 * step };
+        let d = lo + (hi - lo) * f;
+        let (sd, cd) = (d / R_EARTH).sin_cos();
+        (d, sd, cd)
+    })
 }
 
 struct Out<'a> {
@@ -312,6 +391,12 @@ fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f
     let (p1, l1) = (p.lat * DEG, p.lon * DEG);
     let (sp1, cp1) = (p1.sin(), p1.cos());
     let along: Vec<(f64, f64)> = ds.iter().map(|d| (d / R_EARTH).sin_cos()).collect();
+    let row = if !kalt.is_empty() {
+        shared_row(p.lat, az, ds)
+    } else {
+        None
+    };
+    let table = shared_windows(ds, p);
     let mut ray = Ray::default();
     let ordered = ds.windows(2).all(|pair| pair[0] <= pair[1]);
     let (mut peak, mut centres) = (Vec::new(), Vec::new());
@@ -320,15 +405,22 @@ fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f
         let (sa, ca) = (az[a] * DEG).sin_cos();
         // terrain.destinations
         let point = |sd: f64, cd: f64, d: f64| -> Result<f64, Missing> {
-            let sp2 = sp1 * cd + cp1 * sd * ca;
-            let lat = sp2.clamp(-1.0, 1.0).asin() / DEG;
-            let lon = (l1 + (sa * sd * cp1).atan2(cd - sp1 * sp2)) / DEG;
+            let (lat, lon) = destination(sp1, cp1, l1, sa, ca, sd, cd);
             height(t, p, lat, lon, d)
         };
         ray.h.clear();
         ray.rise.clear();
+        let coords = row.as_ref().map(|r| r.rays[a].get_or_init(|| {
+            along.iter().map(|&(sd, cd)| displacement(sp1, cp1, sa, ca, sd, cd)).collect()
+        }));
         for (s, &(sd, cd)) in along.iter().enumerate() {
-            match point(sd, cd, ds[s]) {
+            let sample = if let Some(coords) = coords {
+                let (lat, delta) = coords[s];
+                height(t, p, lat, (l1 + delta) / DEG, ds[s])
+            } else {
+                point(sd, cd, ds[s])
+            };
+            match sample {
                 Ok(h) => {
                     ray.h.push(h);
                     ray.rise.push((h - p.h_obs) / ds[s]);
@@ -343,16 +435,23 @@ fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f
         ray.near_h.clear();
         ray.near_rise.clear();
         if p.refine != 0 && n >= 3 {
-            windows(&mut ray, ds, p, kref, &mut peak, &mut centres);
-            for i in 0..ray.near_d.len() {
-                let d = ray.near_d[i];
-                let (sd, cd) = (d / R_EARTH).sin_cos();
-                match point(sd, cd, d) {
-                    Ok(h) => {
-                        ray.near_h.push(h);
-                        ray.near_rise.push((h - p.h_obs) / d);
-                    }
-                    Err(m) => return (a, Some(m)),
+            windows(&ray, ds, p, kref, &mut peak, &mut centres);
+            let mut sample = |(d, sd, cd)| {
+                let h = point(sd, cd, d)?;
+                ray.near_d.push(d);
+                ray.near_h.push(h);
+                ray.near_rise.push((h - p.h_obs) / d);
+                Ok::<_, Missing>(())
+            };
+            for &c in &centres {
+                let status = if let Some(w) = &table {
+                    let steps = w.centres[c].get_or_init(|| refinement(ds, c, p).collect());
+                    steps.iter().copied().try_for_each(&mut sample)
+                } else {
+                    refinement(ds, c, p).try_for_each(&mut sample)
+                };
+                if let Err(m) = status {
+                    return (a, Some(m));
                 }
             }
         }

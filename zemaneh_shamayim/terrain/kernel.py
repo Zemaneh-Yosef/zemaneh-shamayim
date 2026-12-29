@@ -60,6 +60,19 @@ def available() -> bool:
     return _dll is not None
 
 
+def offline_threads() -> int:
+    """Choose at launch for a standalone area build. The API keeps its shared search gate."""
+    from zemaneh_shamayim.common import usable_cores
+    if not available():
+        return 1
+    cores = usable_cores()
+    try:
+        idle = os.getloadavg()[0] < 1.0
+    except (AttributeError, OSError):
+        idle = False
+    return cores if idle else max(1, cores - 1)
+
+
 def _usable(a) -> bool:
     return a is None or (a.ndim == 2 and a.shape[0] == a.shape[1] and a.shape[0] >= 2 and a.dtype in _DTYPES
                          and a.dtype.isnative and a.flags.c_contiguous)

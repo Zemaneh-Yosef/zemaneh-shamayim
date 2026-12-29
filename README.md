@@ -207,6 +207,10 @@ became 32 s on one core and 7.4 s on six. Where it is not built, or after `ZMANI
 a library built from other code than the Python expects is refused with a warning, so build it again after every
 upgrade (the service logs which one it uses at start).
 
+The [Rust CPU optimizations and benchmarks](docs/cpu-terrain.md) cover sharing ray geometry across
+an observer grid. Standalone area builds with `make_horizon` accept `--threads auto` or a positive
+thread count. The API and its prebuild requests continue to share their existing CPU budget.
+
 `config.json` can hold API tokens (Cloudflare, Earthdata), so it is readable by the service user only;
 `suggest_region.py --save` keeps it that way. The systemd units in `deploy/` sandbox the services: the
 code is read-only to them and only `/var/lib/zmanim-sky` is writable. If your `data_dir` is elsewhere,
