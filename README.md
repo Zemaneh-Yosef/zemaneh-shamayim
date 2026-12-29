@@ -211,6 +211,10 @@ The [Rust CPU optimizations and benchmarks](docs/cpu-terrain.md) cover sharing r
 an observer grid. Standalone area builds with `make_horizon` accept `--threads auto` or a positive
 thread count. The API and its prebuild requests continue to share their existing CPU budget.
 
+An [optional CUDA prototype](docs/cuda-terrain.md) samples terrain on NVIDIA GPUs. Rebuild the Rust
+library after updating. With the optional CUDA packages installed, the default mode checks a batch for
+exact agreement and speed before choosing CUDA. CPU-only installations need no additional packages.
+
 `config.json` can hold API tokens (Cloudflare, Earthdata), so it is readable by the service user only;
 `suggest_region.py --save` keeps it that way. The systemd units in `deploy/` sandbox the services: the
 code is read-only to them and only `/var/lib/zmanim-sky` is writable. If your `data_dir` is elsewhere,
