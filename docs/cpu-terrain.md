@@ -20,6 +20,43 @@ and grids of up to 4,096 steps (at most 8 MB of terms). Other grids use the same
 demand. A sliding three-value comparison identifies the local peaks in one pass, preserving
 the original order when values tie. No algorithm or horizon cache key changes.
 
+## Terrain that is skipped
+
+Most of a ray can't change the answer. The fixed steps are taken in runs of up to 16 (at most 2.5 km). For each
+run the library finds the lowest and highest height the terrain can have there, and reads the samples only if
+that height could reach what the ray already has, for any of the refraction coefficients, or could be one of
+its three highest local maxima. The parts of the refinement windows are tested the same way. The lowest
+height (`floorM`) reads a skipped run only if it could go lower. A run is skipped only when it is strictly
+lower, with 1 cm to spare for rounding, so ties and the order of the points are untouched.
+
+* The ranges come from squares of 8 x 8 and 32 x 32 cells, worked out when first needed and kept beside each
+  array by `kernel.py` (`_bounds_of`) for as long as the array lives: at most 1.7 MB for a 1 arc-second tile
+  and 0.16 MB for a fine chunk. Boxes of a few cells use the interpolated surface itself.
+* Only arrays that can't be written to have them. `common.load_npy` maps files read only on Linux and now marks
+  the array read only on Windows too. For any other array every sample is read, as before.
+* A run is judged only where its box is in one tile, or in two that its own samples reach. Exactly the same tiles
+  and chunks are asked for, so `seaTiles` and what gets built or downloaded don't change.
+* The crests of the previous direction are read first, and 16 neighbouring directions share a first, wider range.
+* Rays reaching past 80 degrees of latitude, and the CUDA sampler's heights, skip nothing.
+
+`tests/test_skipping.py` traces 60 random terrains three ways each with and without skipping (holes, ties, coasts,
+hollows below the sea, tile corners, the antimeridian, high latitudes) and compares every bit and every tile asked for.
+
+Laptop, production snapshot, 150 km, median of rotating runs against the build before this change. All raw
+results and JSON were identical, and the 493-spot JSON has the digest measured on myVPS (below).
+**Not yet measured on myVPS.**
+
+| Area | Observers | Threads | Before | With skipping |
+|---|---:|---:|---:|---:|
+| Jerusalem 1.25 km | 493 | 5 | 12.19 s | 4.91 s |
+| Jerusalem 0.5 km | 82 | 5 | 2.53 s | 0.96 s |
+| Great Neck 0.5 km | 82 | 5 | 2.54 s | 1.10 s |
+| Jerusalem point | 1 | 1 | 0.111 s | 0.048 s |
+| Great Neck point | 1 | 1 | 0.136 s | 0.056 s |
+
+The 493-observer medians are of two runs, the others of three (areas) or five (points). Terrain was in memory;
+a first request that has to read its tiles from disk was not timed.
+
 ## Running
 
 Build on the target machine with Rust 1.70 or newer for std::sync::OnceLock and a Cargo version
@@ -29,6 +66,7 @@ that supports the project's lockfile. Rebuild the library before starting a new 
 cargo build --release --manifest-path zemaneh_shamayim/terrain/native/Cargo.toml
 cargo test --manifest-path zemaneh_shamayim/terrain/native/Cargo.toml
 python tests/test_cpu_geometry.py
+python tests/test_skipping.py
 python tests/test_kernel.py
 ```
 

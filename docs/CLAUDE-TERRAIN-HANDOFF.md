@@ -5,6 +5,13 @@ Review branch `perf/terrain-cpu-cuda-review` starts at `origin/main` commit
 reduce terrain search time while preserving the exact horizon inputs to visible sunrise
 and sunset. The client solver was unchanged and its runtime was outside the benchmarks.
 
+## Follow-up, 2026-12-29
+
+The review found no correctness blocker in 91756bb. A further CPU change on top of this branch skips terrain that
+can't affect a ray (see [CPU notes](cpu-terrain.md), "Terrain that is skipped"): 2.3 to 2.6 times faster on the
+laptop, with identical results. It raises the native ABI to v3, so the library and `kernel.py` must be updated
+together. It has not been run on myVPS. The measurements below predate it.
+
 ## Review order
 
 1. **91756bb** is the standalone Rust CPU change for Contabo myVPS. Review this first.
