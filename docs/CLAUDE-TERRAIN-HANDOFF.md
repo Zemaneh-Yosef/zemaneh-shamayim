@@ -10,7 +10,8 @@ and sunset. The client solver was unchanged and its runtime was outside the benc
 The review found no correctness blocker in 91756bb. A further CPU change on top of this branch skips terrain that
 can't affect a ray (see [CPU notes](cpu-terrain.md), "Terrain that is skipped"): 2.3 to 2.6 times faster on the
 laptop, with identical results. It raises the native ABI to v3, so the library and `kernel.py` must be updated
-together. It has not been run on myVPS. The measurements below predate it.
+together. On myVPS (isolated copies) it is 2.5 to 3.9 times
+faster than the deployed build, with identical results. It is not deployed. The measurements below predate it.
 
 ## Review order
 
