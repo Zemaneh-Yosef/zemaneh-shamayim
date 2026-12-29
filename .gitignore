@@ -1,4 +1,5 @@
 __pycache__/
+.gpu-deps/
 *.pyc
 config.json
 config.json.bak

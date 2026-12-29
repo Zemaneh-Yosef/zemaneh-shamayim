@@ -478,12 +478,15 @@ def sun_azimuth_ranges(lat: float, horizon_deg, base: dict | None = None) -> dic
     return ranges
 
 
-def angle_deg_fn(tiles: "Tiles", spots, eyes, ds, floor: float = 0.0):
+def angle_deg_fn(tiles: "Tiles", spots, eyes, ds, floor: float = 0.0, batch=None):
     """horizon_deg for sun_azimuth_ranges: the lowest horizon angle (deg) among `spots` at each azimuth."""
     def f(az):
         best = np.full(len(az), np.inf)
-        for (la, lo), h in zip(spots, eyes):
-            best = np.minimum(best, _angles(tiles, la, lo, h, np.asarray(az, float), ds, floor=floor)[0])
+        az = np.asarray(az, float)
+        fixed = batch(spots, eyes, az, ds, False) if batch else None
+        for i, ((la, lo), h) in enumerate(zip(spots, eyes)):
+            best = np.minimum(best, _angles(tiles, la, lo, h, az, ds, floor=floor,
+                                            fixed=fixed[i] if fixed is not None else None)[0])
         return np.degrees(best)
     return f
 
@@ -608,7 +611,7 @@ def _compiled(tiles) -> "tuple | None":
     if isinstance(tiles, sea.AboveSea):
         tiles, offset = tiles.raw, tiles.offset
     fine = getattr(tiles, "fine", None)
-    if type(tiles).heights is not Tiles.heights:
+    if getattr(type(tiles), "heights", None) is not Tiles.heights:
         return None
     if fine is not None:
         from zemaneh_shamayim.terrain import dem_layers
@@ -618,7 +621,7 @@ def _compiled(tiles) -> "tuple | None":
 
 
 def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: float = 0.0,
-            alternates: bool = False, refine: bool = False, compact: bool = False):
+            alternates: bool = False, refine: bool = False, compact: bool = False, fixed=None):
     """For each azimuth: (best angle proxy [rad], its distance [m], its terrain height [m]). With alternates,
     also a fourth item: for each azimuth the [(distance, height), ...] of the points that are highest under
     the coefficients of K_ALTERNATES but are not the main one (usually none), and a fifth: the lowest terrain
@@ -631,7 +634,7 @@ def _angles(tiles: Tiles, lat, lon, h_obs, az, ds, chunk: int = 128, floor: floa
         out = kernel.angles(raw, lat, lon, h_obs, az, ds, floor=floor, reff=REFF, sea_offset=offset, fine=fine,
                             fine_deg=dem_layers.FINE_CHUNK_DEG, kalt=K_ALTERNATES if alternates else (),
                             kref=K_REFINE if alternates else (), refine=refine, peaks=REFINE_PEAKS,
-                            samples=REFINE_SAMPLES, reach=REFINE_REACH, compact=compact)
+                            samples=REFINE_SAMPLES, reach=REFINE_REACH, compact=compact, fixed=fixed)
         if out is not None:
             return out if alternates else out[:3]
     best_a, best_d, best_h = np.empty(len(az)), np.empty(len(az)), np.empty(len(az))
@@ -772,17 +775,22 @@ def _profile(angles, az):
     return _Profile(az, d, h, first, lows)
 
 
-def horizon_for_point(tiles: Tiles, lat: float, lon: float, *, eye: float = EYE_M, height: float | None = None,
-                      min_km: float = 1.0, max_km: float = 150.0, az_step: float = 0.1,
-                      sides=("sunrise", "sunset"), az_ranges: dict | None = None,
-                      floor: float | None = None, _sampling=None) -> dict:
+def _observer(tiles, lat, lon, eye, height, floor):
     raw = tiles.ground(lat, lon)
     floor = surface_floor(raw) if floor is None else floor
     ground = max(raw, floor)
     h_obs = height if height is not None else ground + eye
-    ds = _sampling[0] if _sampling else steps_for(tiles, min_km, max_km, fine=True)
     out = {"lat": round(lat, 6), "lon": round(lon, 6), "ground": round(ground, 1), "height": round(h_obs, 1),
            "groundM": round(raw, 1)}
+    return out, h_obs, floor
+
+
+def horizon_for_point(tiles: Tiles, lat: float, lon: float, *, eye: float = EYE_M, height: float | None = None,
+                      min_km: float = 1.0, max_km: float = 150.0, az_step: float = 0.1,
+                      sides=("sunrise", "sunset"), az_ranges: dict | None = None,
+                      floor: float | None = None, _sampling=None) -> dict:
+    out, h_obs, floor = _observer(tiles, lat, lon, eye, height, floor)
+    ds = _sampling[0] if _sampling else steps_for(tiles, min_km, max_km, fine=True)
     ranges = az_ranges or azimuth_ranges(lat)
     for side in sides:
         if _sampling:
@@ -1054,10 +1062,40 @@ def vantage_search(tiles: Tiles, lat: float, lon: float, radius_km: float = 0.0,
 
 
 def _solar_points(tiles, lat, cands, raw, floor, eye, min_km, max_km, observers, all_spots, progress, threads):
+    compiled = _compiled(tiles)
+    gpu = kernel.area_sampler() if compiled and not all_spots and len(cands) >= 16 else None
+    with contextlib.ExitStack() as stack:
+        pool = None
+        if threads > 1 and compiled:
+            pool = ThreadPoolExecutor(min(threads, len(cands)))
+            stack.callback(pool.shutdown, cancel_futures=True)
+        batch = None
+        if gpu:
+            from zemaneh_shamayim.terrain import dem_layers
+            cache = stack.enter_context(gpu.resident())
+
+            def batch(spots, eyes, az, ds, profiles):
+                if kernel.area_sampler() is not gpu:
+                    return None
+                if gpu.trace_batch is not None:
+                    return gpu.trace_batch(cache, compiled, spots, eyes, az, ds, floor, profiles)
+                try:
+                    return kernel.area_fixed(gpu, cache, compiled, spots, az, ds, floor,
+                                             dem_layers.FINE_CHUNK_DEG, pool, threads, SEARCH_GATE)
+                except MemoryError:
+                    log.warning("Insufficient memory for batched heights, tracing individually")
+                    return None
+
+        return _solar_search(tiles, lat, cands, raw, floor, eye, min_km, max_km, observers,
+                             all_spots, progress, pool, batch)
+
+
+def _solar_search(tiles, lat, cands, raw, floor, eye, min_km, max_km, observers, all_spots, progress, pool, batch):
     grounds = np.maximum(raw, floor)
     ds_coarse = steps_for(tiles, min_km, max_km, fine=False)
     # the area's earliest sunrise / latest sunset is over its lowest horizon: widen where even that hides the Sun
-    ranges = sun_azimuth_ranges(lat, angle_deg_fn(tiles, cands, grounds + eye, ds_coarse, floor))
+    options = {"batch": batch} if batch else {}
+    ranges = sun_azimuth_ranges(lat, angle_deg_fn(tiles, cands, grounds + eye, ds_coarse, floor, **options))
 
     sampling = None
     if not all_spots:
@@ -1072,16 +1110,15 @@ def _solar_points(tiles, lat, cands, raw, floor, eye, min_km, max_km, observers,
             return horizon_for_point(tiles, spot[0], spot[1], eye=eye, min_km=min_km, max_km=max_km,
                                      az_ranges=ranges, floor=floor, _sampling=sampling)
 
-    pool = ThreadPoolExecutor(min(threads, len(cands))) if threads > 1 and _compiled(tiles) else None
     full = []
-    try:
-        for hz in (pool.map(trace, cands) if pool else map(trace, cands)):     # both keep the spots' order
-            full.append(hz)
-            if progress:
-                progress(len(full), len(cands))
-    finally:
-        if pool:
-            pool.shutdown(cancel_futures=True)
+    if batch:
+        horizons = _batch_horizons(tiles, cands, floor, eye, sampling, pool, batch)
+    else:
+        horizons = pool.map(trace, cands) if pool else map(trace, cands)
+    for hz in horizons:
+        full.append(hz)
+        if progress:
+            progress(len(full), len(cands))
     wins: dict[int, dict] = {}
     for side in ranges:
         for p, azs in lowest_spots(full, side).items():
@@ -1100,6 +1137,32 @@ def _solar_points(tiles, lat, cands, raw, floor, eye, min_km, max_km, observers,
         points.append(hz)
     points.sort(key=lambda q: -sum(((b - a) % 360) for r in q["wins"].values() for a, b in r))
     return points
+
+
+def _batch_horizons(tiles, cands, floor, eye, sampling, pool, batch):
+    ds, directions = sampling
+    # Bound the host array of fixed heights to 1 GiB, one side at a time.
+    per_side = max(len(az) for az, _ in directions.values()) * len(ds) * 8
+    limit = max(1, min(256, (1 << 30) // max(per_side, 1)))
+    for start in range(0, len(cands), limit):
+        spots = cands[start:start + limit]
+        rows, heights, _ = zip(*(_observer(tiles, la, lo, eye, None, floor) for la, lo in spots))
+        for side, (az, rounded) in directions.items():
+            fixed = batch(spots, heights, az, ds, True)
+
+            def finish(i):
+                la, lo = spots[i]
+                with SEARCH_GATE:
+                    angles = _angles(tiles, la, lo, heights[i], az, ds, floor=floor, alternates=True,
+                                     refine=True, compact=True, fixed=fixed[i] if fixed is not None else None)
+                    return _profile(angles, rounded)
+
+            indices = range(len(spots))
+            profiles = pool.map(finish, indices) if pool else map(finish, indices)
+            for row, profile in zip(rows, profiles):
+                row[side] = profile
+            del fixed
+        yield from rows
 
 
 def _offsets(lat0: float, lon0: float, spots):

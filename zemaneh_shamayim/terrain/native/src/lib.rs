@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const R_EARTH: f64 = 6371008.8;
 const DEG: f64 = std::f64::consts::PI / 180.0;
 
@@ -43,6 +43,7 @@ pub struct Params {
     samples: i32,
     reach: i32,
     refine: i32,
+    fixed: *const f64, // optional [azimuth][distance] heights from the CUDA sampler
 }
 
 enum Data<'a> {
@@ -118,10 +119,15 @@ fn above_sea(h: f64, offset: f64) -> f64 {
 }
 
 /// terrain._heights_on for one point: the fine data within its reach, else the 1" tiles, no lower than the floor.
-fn height(t: &Terrain, p: &Params, lat: f64, lon: f64, d: f64) -> Result<f64, Missing> {
+fn longitude(lon: f64) -> f64 {
     // Preserve the addition and subtraction (and their rounding) in the common case.
     let shifted = lon + 180.0;
-    let lon = if (0.0..360.0).contains(&shifted) { shifted } else { shifted.rem_euclid(360.0) } - 180.0;
+    let wrapped = if (0.0..360.0).contains(&shifted) { shifted } else { shifted.rem_euclid(360.0) };
+    wrapped - 180.0
+}
+
+fn height(t: &Terrain, p: &Params, lat: f64, lon: f64, d: f64) -> Result<f64, Missing> {
+    let lon = longitude(lon);
     let (ti, tj) = (lat.floor(), lon.floor());
     let e = t.find(COARSE, ti as i32, tj as i32)?;
     // Keep tile discovery and missing-tile errors in their original order.
@@ -147,6 +153,8 @@ fn height(t: &Terrain, p: &Params, lat: f64, lon: f64, d: f64) -> Result<f64, Mi
     Ok(if h < p.floor { p.floor } else { h })
 }
 
+// Keep libm operations on the same CPU for both paths. CUDA's asin and atan2 can
+// differ in the last bit, enough to change a sample near a tile boundary.
 #[inline]
 fn destination(sp1: f64, cp1: f64, l1: f64, sa: f64, ca: f64, sd: f64, cd: f64) -> (f64, f64) {
     let (lat, delta) = displacement(sp1, cp1, sa, ca, sd, cd);
@@ -220,6 +228,48 @@ fn shared_windows(ds: &[f64], p: &Params) -> Option<Arc<Windows>> {
     });
     *table = Some(w.clone());
     Some(w)
+}
+
+/// Collect only the tiles actually touched, including coarse fallbacks for fine holes.
+/// # Safety
+/// Valid params, az[na], ds[n], xy[na*n][2], keys[capacity][3]. Zero means retry on CPU.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_grid(
+    p: &Params, az: *const f64, na: usize, ds: *const f64, n: usize,
+    xy: *mut [f64; 2], keys: *mut [i32; 3], capacity: usize,
+) -> usize {
+    let ds = std::slice::from_raw_parts(ds, n);
+    let along: Vec<_> = ds.iter().map(|d| (d / R_EARTH).sin_cos()).collect();
+    let p1 = p.lat * DEG;
+    let (sp, cp) = (p1.sin(), p1.cos());
+    let mut seen = Vec::new();
+    let mut last = [None; 2];
+    let mut add = |kind: i32, i: f64, j: f64| {
+        let key = [kind, i.floor() as i32, j.floor() as i32];
+        let prev = &mut last[kind as usize];
+        if *prev != Some(key) {
+            *prev = Some(key);
+            if !seen.contains(&key) {
+                if seen.len() == capacity { return false; }
+                keys.add(seen.len()).write(key);
+                seen.push(key);
+            }
+        }
+        true
+    };
+    for (a, angle) in std::slice::from_raw_parts(az, na).iter().enumerate() {
+        let (sa, ca) = (angle * DEG).sin_cos();
+        for (s, &(sd, cd)) in along.iter().enumerate() {
+            let (lat, lon) = destination(sp, cp, p.lon * DEG, sa, ca, sd, cd);
+            let lon = longitude(lon);
+            if !add(COARSE, lat, lon) || (ds[s] <= p.fine_within_m &&
+                !add(FINE, lat / p.fine_deg + 1e-9, lon / p.fine_deg + 1e-9)) {
+                return 0;
+            }
+            xy.add(a * n + s).write([lat, lon]);
+        }
+    }
+    seen.len()
 }
 
 /// The index of the first largest value of rise - d * coef, and that value.
@@ -386,12 +436,12 @@ struct Out<'a> {
 
 /// Traces az[from..]; returns the first azimuth not done and the terrain it lacks (None: all done).
 #[allow(clippy::too_many_arguments)]
-fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f64], kref: &[f64], out: &mut Out) -> (usize, Option<Missing>) {
+fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f64], kref: &[f64], out: &mut Out, fixed: &[f64]) -> (usize, Option<Missing>) {
     let n = ds.len();
     let (p1, l1) = (p.lat * DEG, p.lon * DEG);
     let (sp1, cp1) = (p1.sin(), p1.cos());
     let along: Vec<(f64, f64)> = ds.iter().map(|d| (d / R_EARTH).sin_cos()).collect();
-    let row = if !kalt.is_empty() {
+    let row = if fixed.is_empty() && !kalt.is_empty() {
         shared_row(p.lat, az, ds)
     } else {
         None
@@ -417,8 +467,10 @@ fn trace(t: &Terrain, p: &Params, az: &[f64], from: usize, ds: &[f64], kalt: &[f
             let sample = if let Some(coords) = coords {
                 let (lat, delta) = coords[s];
                 height(t, p, lat, (l1 + delta) / DEG, ds[s])
-            } else {
+            } else if fixed.is_empty() {
                 point(sd, cd, ds[s])
+            } else {
+                Ok(fixed[a * n + s])
             };
             match sample {
                 Ok(h) => {
@@ -499,6 +551,7 @@ pub extern "C" fn kernel_version() -> u32 {
 /// # Safety
 /// Every pointer must hold as many items as its count says (kernel.py is the only caller): tiles[ntiles], each
 /// with n x n values of its dtype; az, best_*, alt_n, low [na]; alt_d, alt_h [na * nalt]; ds[n]; need[3].
+/// When non-null p.fixed must hold na * n heights.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_angles(
     p: *const Params, tiles: *const Tile, ntiles: usize, az: *const f64, na: usize, from: usize, ds: *const f64,
@@ -537,11 +590,56 @@ pub unsafe extern "C" fn kernel_angles(
         alt_n: from_raw_parts_mut(alt_n, na),
         low: from_raw_parts_mut(low, na),
     };
-    let (done, missing) = trace(&terrain, &*p, list(az, na), from, list(ds, n), list(kalt, nalt), list(kref, nref), &mut out);
+    let fixed = if (*p).fixed.is_null() { &[][..] } else { list((*p).fixed, na * n) };
+    let (done, missing) = trace(&terrain, &*p, list(az, na), from, list(ds, n), list(kalt, nalt), list(kref, nref), &mut out, fixed);
     if let Some(m) = missing {
         from_raw_parts_mut(need, 3).copy_from_slice(&[m.kind, m.k0, m.k1]);
     }
     done
+}
+
+/// Re-evaluate only the distances selected on the GPU, using the CPU math library.
+/// Row layout: angle, main distance/height, minimum distance/height, then
+/// zero-terminated alternate distance/height pairs. Never change selected distances.
+///
+/// # Safety
+/// Same tile contract as kernel_angles. az[na], rows[na * stride].
+#[no_mangle]
+pub unsafe extern "C" fn kernel_resample(
+    p: &Params, tiles: *const Tile, nt: usize, az: *const f64, na: usize,
+    rows: *mut f64, stride: usize,
+) -> bool {
+    if stride < 5 || stride % 2 == 0 { return false; }
+    let entries = std::slice::from_raw_parts(tiles, nt).iter().map(|t| {
+        let n = t.n as usize;
+        let data = if t.data.is_null() {
+            Data::None
+        } else if t.dtype == INT16 {
+            Data::Int16(std::slice::from_raw_parts(t.data.cast(), n * n))
+        } else {
+            Data::Float32(std::slice::from_raw_parts(t.data.cast(), n * n))
+        };
+        Entry { kind: t.kind, k0: t.k0, k1: t.k1, n, data }
+    }).collect();
+    let terrain = Terrain { tiles: entries, last: [Cell::new(0), Cell::new(0)] };
+    let p1 = p.lat * DEG;
+    let (sp, cp) = (p1.sin(), p1.cos());
+    let output = std::slice::from_raw_parts_mut(rows, na * stride);
+    for (&a, row) in std::slice::from_raw_parts(az, na).iter().zip(output.chunks_exact_mut(stride)) {
+        let (sa, ca) = (a * DEG).sin_cos();
+        for i in (1..stride).step_by(2) {
+            let d = row[i];
+            if d == 0.0 { continue; }
+            let (sd, cd) = (d / R_EARTH).sin_cos();
+            let (lat, lon) = destination(sp, cp, p.lon * DEG, sa, ca, sd, cd);
+            match height(&terrain, p, lat, lon, d) {
+                Ok(h) => row[i+1] = h,
+                Err(_) => return false,
+            }
+        }
+        row[0] = (row[2] - p.h_obs) / row[1] - row[1] * (1.0 / (2.0 * p.reff));
+    }
+    true
 }
 
 #[cfg(test)]
