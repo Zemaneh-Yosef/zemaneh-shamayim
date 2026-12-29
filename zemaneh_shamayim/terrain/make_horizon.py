@@ -51,7 +51,7 @@ import sys
 import time
 from pathlib import Path
 
-from zemaneh_shamayim.terrain import terrain
+from zemaneh_shamayim.terrain import kernel, terrain
 from zemaneh_shamayim.common import DEFAULT_CONFIG, config_path, load_config
 from zemaneh_shamayim.terrain.server_terrain import ServerTerrain
 
@@ -115,7 +115,14 @@ def main(argv=None):
                     help="vantage mode: every candidate spot with its full horizon, kept or not (to check the "
                          "choice: royzmanimwebsite's _denoDebug/checkVantage.mjs compares the two)")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--threads", default="1", help="area tracing threads, or auto for a standalone CPU build")
     a = ap.parse_args(argv)
+    if a.threads == "auto":
+        threads = kernel.offline_threads()
+    elif a.threads.isdecimal() and int(a.threads) > 0:
+        threads = int(a.threads)
+    else:
+        ap.error("--threads must be a positive integer or auto")
     bbox = [float(v) for v in a.bbox.split(",")] if a.bbox else None
     if bbox is None and (a.lat is None or a.lon is None):
         ap.error("give LAT LON, or --bbox")
@@ -150,7 +157,7 @@ def main(argv=None):
         res = terrain.horizon_set(tiles, a.lat, a.lon, radius_km=a.radius_km, bbox=bbox, grid_m=a.grid_m, eye=a.eye,
                                   height=a.height, min_km=a.min_km, max_km=a.max_km,
                                   moon=a.moon, moon_percentile=a.moon_percentile, all_spots=a.all_spots,
-                                  progress=Progress("tracing spots"))
+                                  threads=threads, progress=Progress("tracing spots"))
     except (FileNotFoundError, RuntimeError) as e:
         sys.exit(str(e))
     text = json.dumps(res, separators=(",", ":"))
