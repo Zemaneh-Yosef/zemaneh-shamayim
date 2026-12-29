@@ -377,7 +377,11 @@ def load_npy(path):
     """A .npy file for reading only: memory-mapped on Linux (pages read as used, shared between processes),
     read into memory on Windows, where a map would keep the file from being replaced or deleted."""
     import numpy as np
-    return np.load(path, mmap_mode="r") if KEEP_MAPS else np.load(path)
+    if KEEP_MAPS:
+        return np.load(path, mmap_mode="r")
+    a = np.load(path)
+    a.flags.writeable = False              # as a map is: terrain/kernel.py keeps what it learns of such an array
+    return a
 
 
 def replace_dir(src: Path, dst: Path) -> None:

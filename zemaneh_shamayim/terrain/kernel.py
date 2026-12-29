@@ -13,13 +13,14 @@ import os
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 import numpy as np
 
 log = logging.getLogger("terrain")
 
-VERSION = 2                     # of native/src/lib.rs: a library built from other code is not used
+VERSION = 3                     # of native/src/lib.rs: a library built from other code is not used
 COARSE, FINE = 0, 1
 _DTYPES = {np.dtype(np.int16): 0, np.dtype(np.float32): 1}
 _NAME = {"win32": "terrain_kernel.dll", "darwin": "libterrain_kernel.dylib"}.get(sys.platform, "libterrain_kernel.so")
@@ -51,9 +52,11 @@ def _load():
     d, i = C.POINTER(C.c_double), C.POINTER(C.c_int32)
     dll.kernel_grid.restype = C.c_size_t
     dll.kernel_grid.argtypes = [C.POINTER(_Params), d, C.c_size_t, d, C.c_size_t, d, i, C.c_size_t]
+    dll.kernel_bounds_size.restype = C.c_size_t
+    dll.kernel_bounds_size.argtypes = [C.c_size_t]
     dll.kernel_angles.restype = C.c_size_t
-    dll.kernel_angles.argtypes = [C.POINTER(_Params), C.POINTER(_Tile), C.c_size_t, d, C.c_size_t, C.c_size_t, d,
-                                  C.c_size_t, d, C.c_size_t, d, C.c_size_t, d, d, d, d, d, i, d, i]
+    dll.kernel_angles.argtypes = [C.POINTER(_Params), C.POINTER(_Tile), C.POINTER(C.c_void_p), C.c_size_t, d, C.c_size_t,
+                                  C.c_size_t, d, C.c_size_t, d, C.c_size_t, d, C.c_size_t, d, d, d, d, d, i, d, i]
     return dll
 
 
@@ -102,6 +105,24 @@ def offline_threads() -> int:
 def _usable(a) -> bool:
     return a is None or (a.ndim == 2 and a.shape[0] == a.shape[1] and a.shape[0] >= 2 and a.dtype in _DTYPES
                          and a.dtype.isnative and a.flags.c_contiguous)
+
+
+_bounds: dict = {}               # id of a tile's array -> (weak reference to it, its bounds)
+
+
+def _bounds_of(a):
+    """Room for the array's lowest and highest heights by square, which the library fills in as it needs them
+    (lib.rs, Entry::range). Kept as long as the array is. Only for arrays that can't be written to, as the tiles
+    mapped from disk are: None for others, and every sample is read."""
+    if a is None or a.flags.writeable:
+        return None
+    key = id(a)
+    held = _bounds.get(key)
+    if held is None or held[0]() is not a:
+        room = np.full(_dll.kernel_bounds_size(a.shape[0]), 2 ** 64 - 1, np.uint64)
+        # the array's id can be used again only after this has run
+        held = _bounds[key] = weakref.ref(a, lambda _: _bounds.pop(key, None)), room
+    return held[1]
 
 
 def _ptr(a: np.ndarray, kind=C.c_double):
@@ -274,11 +295,11 @@ def _angles(gpu, tiles, lat: float, lon: float, h_obs: float, az, ds, *, floor: 
         if fixed.dtype != np.float64 or fixed.size != na * len(ds) or not fixed.flags.c_contiguous:
             raise ValueError("invalid fixed terrain samples")
         params.fixed = fixed.ctypes.data
-    table = (_Tile * 16)()
+    table, bounds = (_Tile * 16)(), (C.c_void_p * 16)()
     held = []                                  # the arrays the table points into, alive until the call returns
     have, done = set(), 0
     while True:
-        done = _dll.kernel_angles(C.byref(params), table, len(held), _ptr(az), na, done, _ptr(ds), len(ds), _ptr(kalt),
+        done = _dll.kernel_angles(C.byref(params), table, bounds, len(held), _ptr(az), na, done, _ptr(ds), len(ds), _ptr(kalt),
                                   nk, _ptr(kref), len(kref), _ptr(best_a), _ptr(best_d), _ptr(best_h), _ptr(alt_d),
                                   _ptr(alt_h), _ptr(alt_n, C.c_int32), _ptr(low), _ptr(need, C.c_int32))
         if done >= na:
@@ -295,9 +316,12 @@ def _angles(gpu, tiles, lat: float, lon: float, h_obs: float, az, ds, *, floor: 
             bigger = (_Tile * (2 * len(table)))()
             C.memmove(bigger, table, C.sizeof(table))
             table = bigger
+            bounds = (C.c_void_p * len(table))(*bounds)
         table[len(held)] = _Tile(kind, k0, k1, 0 if a is None else a.shape[0], 0 if a is None else _DTYPES[a.dtype],
                                  None if a is None else a.ctypes.data)
-        held.append(a)
+        room = _bounds_of(a)
+        bounds[len(held)] = None if room is None else room.ctypes.data
+        held.append((a, room))
     if compact:
         # Pack each main crest followed by its alternatives. Don't retain the
         # worst-case (azimuths x coefficients) scratch arrays across observers.
