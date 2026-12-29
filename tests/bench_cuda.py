@@ -134,7 +134,7 @@ def compare(tiles, lat, lon, radius, threads, repeat, km, moon=False, tracer=Non
         _, result, actual, samples, _ = run("cuda", True)
         if tracer:
             print("Rust retraced", tracer.retraced, "of", tracer.rays, "rays", flush=True)
-            print("CUDA launches so far, shared/global:", tracer.shared_launches, tracer.global_launches)
+            print("CUDA launches so far:", tracer.launches)
         if reference != result or raw != actual:
             print("remaining differences", differences)
             raise AssertionError(f"JSON equal: {reference == result}, raw results equal: {raw == actual}")
@@ -172,11 +172,7 @@ if __name__ == "__main__":
     ap.add_argument("--km", type=float, default=150)
     ap.add_argument("--moon", action="store_true")
     ap.add_argument("--trace", action="store_true", help="experimental full CUDA trace and Rust winner resampling")
-    ap.add_argument("--global-workspace", action="store_true",
-                    help="force long-ray scratch storage even when a ray fits in shared memory")
     args = ap.parse_args()
-    if args.global_workspace and not args.trace:
-        ap.error("--global-workspace requires --trace")
     if not kernel.sampler():
         ap.error("CUDA unavailable. Check the Rust build and optional dependencies.")
     print(kernel.sampler().name, flush=True)
@@ -184,8 +180,6 @@ if __name__ == "__main__":
     if args.trace:
         from cuda_trace import Tracer
         tracer = Tracer(kernel.sampler())
-        if args.global_workspace:
-            tracer.shared_bytes = 0
         kernel.sampler().trace_batch = tracer.batch
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)

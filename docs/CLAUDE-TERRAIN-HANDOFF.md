@@ -13,6 +13,11 @@ laptop, with identical results. It raises the native ABI to v3, so the library a
 together. On myVPS (isolated copies) it is 2.5 to 3.9 times
 faster than the deployed build, with identical results. It is not deployed. The measurements below predate it.
 
+The full CUDA tracer now skips terrain the same way ([GPU notes](cuda-terrain.md), "Terrain that is skipped"). It is
+2.4 to 2.8 times faster than before on production areas, with identical corrected results. Against the CPU, which
+gained as much, it is 1.16 times faster for Jerusalem 493, equal for Jerusalem 82, and slower for Great Neck 82 and
+for points. It is still used only by the benchmark.
+
 ## Review order
 
 1. **91756bb** is the standalone Rust CPU change for Contabo myVPS. Review this first.
@@ -56,8 +61,8 @@ The GPU notes linked from the CPU report arrive in the second commit.
   calibration and can still fall back. Check device failure, batch retry, memory
   limits, tile lifetime and progress reporting in `terrain.py` and `cuda_sampler.py`.
 - Only `tests/bench_cuda.py --trace` exercises full tracing in the benchmark.
-  Automatic selection never enables it. The 1,152-sample cap was removed using
-  dynamic shared memory with global scratch fallback. Review near-ties, missing
+  Automatic selection never enables it. Its scratch space is in global
+  memory, so rays can be of any length. Review the bounds for skipping, near-ties, missing
   tiles and refinement window selection in `trace.cu` and `tests/cuda_trace.py`.
   Rust rechecks selected heights and retraces ambiguous rays. This passed the
   tested cases, with no general guarantee for unseen terrain.
@@ -110,6 +115,7 @@ cargo test --manifest-path zemaneh_shamayim/terrain/native/Cargo.toml
 python tests/test_cpu_geometry.py
 python tests/test_kernel.py
 python tests/test_cuda_selection.py
+python tests/test_skipping.py
 python tests/test_search_gate.py
 python tests/test_horizon_optimizations.py
 python tests/test_observers.py
