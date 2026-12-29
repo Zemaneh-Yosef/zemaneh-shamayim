@@ -26,12 +26,31 @@ It does not change what `auto` selects. Rebuild the release library to get the o
 `kernel_resample` entry point. The prototype uses the current 23 alternate coefficients and 12
 refinement coefficients, and supports three peaks with 81 samples per window.
 
-The tracer sizes its scratch space from the actual number of distances and refinement windows.
-It queries the GPU's opt-in shared memory per block and subtracts the kernel's static allocation.
-If a ray exceeds the remaining space, the same kernel uses global device memory. It processes
-consecutive groups of whole rays in a reusable 128 MiB workspace (or one ray if larger). This avoids
-splitting a peak across distance segments. The full-trace benchmark allows up to 768 MiB of
-resident terrain. The regular sampler's cache budget remains unchanged.
+The tracer sizes its scratch space from the actual number of distances and refinement windows, in
+global device memory. It processes consecutive groups of whole rays in a reusable 256 MiB workspace
+(or one ray if larger). This avoids splitting a peak across distance segments. The samples used to be
+in shared memory, but then only one ray fits on a processor at a time, and it mostly waits: that took
+twice as long. The full-trace benchmark allows up to 768 MiB of resident terrain. The regular
+sampler's cache budget remains unchanged.
+
+### Terrain that is skipped
+
+As on the CPU ([notes](cpu-terrain.md)), a stretch of a ray is read only if it could change the
+result. A small kernel records the lowest and highest height of each 8×8 and 32×32 square of cells
+when a tile is uploaded. For each ray:
+
+1. The middle of every run (up to 16 steps and 2.5 km) gets a lowest and highest possible angle. The
+   best lowest one is a floor for each coefficient, and for the third-highest peak.
+2. A run whose highest possible angle is under all of those is skipped. The rest are read exactly.
+3. The lowest height then reads only the skipped runs that could go lower.
+
+Steps 1 and 2 use single precision, which this GPU computes much faster than double. They are bounds,
+with about 13 m of allowance around positions and 1 cm in height, over the errors NVIDIA documents
+for `sincosf`, `asinf` and `atan2f`
+([CUDA 12.9 guide](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-c-programming-guide/index.html)).
+A run is always read where the terrain is partly missing or a tile hasn't been loaded. Positions
+within a run come from a cubic through four exact points. Both hold to 65° of latitude. Rays that
+could pass it are read in full.
 
 Each CUDA block traces one direction for one observer. It generates geographic coordinates, samples
 the resident elevation tiles, locates the highest local peaks, builds and deduplicates refinement
@@ -45,7 +64,7 @@ The benchmark compares three modes in rotating order after separate audit runs.
 * `native` measures the CUDA trace without corrections. Device trigonometry changes low bits.
   The diagnostic reports these differences even when the JSON agrees.
 * `cuda` with `--trace` evaluates the selected distances using Rust's original trigonometry and
-  interpolation. Where two different distances have scores within 1e-12, or two minima above the
+  interpolation. Where two different distances have scores within 1e-11, or two minima above the
   floor differ by less than 1e-7 m, the prototype retraces the direction on the CPU. These thresholds
   decide which rays to retrace. Comparisons use no tolerance.
 
@@ -69,7 +88,7 @@ groups. Resident terrain is capped at 384 MiB per search. An unsupported group r
 
 ## Reproduce
 
-Build from the repository root. ABI version 2 is required. CUDA is optional. These PowerShell commands
+Build from the repository root. ABI version 3 is required. CUDA is optional. These PowerShell commands
 use the Windows packages tested on the RTX 3060 Laptop GPU, driver 621.40, Python 3.14.
 
 ```powershell
@@ -87,13 +106,13 @@ python tests/test_kernel.py
 python tests/test_cuda_selection.py
 python tests/test_cuda_area.py
 python tests/test_cuda_trace.py
+python tests/test_cuda_skipping.py
 python tests/bench_cuda.py --trace --radius 0 0.5 1.25
 python tests/bench_cuda.py --trace --skadi 31.784 35.2137 --km 18 --radius 0.5 1.25
 python tests/bench_cuda.py --trace --skadi 40.8007 -73.7285 --km 18 --radius 0.5
 python tests/bench_cuda.py --trace --moon --km 30 --radius 0 0.25 --repeat 1
 python tests/bench_cuda.py --trace --production .gpu-deps/myvps-terrain --site jerusalem --radius 1.25 0.5 0
 python tests/bench_cuda.py --trace --production .gpu-deps/myvps-terrain --site great-neck --radius 0.5
-python tests/bench_cuda.py --trace --production .gpu-deps/myvps-terrain --site jerusalem --radius 0 --global-workspace --repeat 1
 Remove-Item Env:ZMANIM_KERNEL
 ```
 
@@ -121,6 +140,26 @@ annotations, network overhead and client sunrise calculations.
 
 ### Production benchmark results
 
+With skipping on both the CPU and the GPU (2026-12-29). Median seconds of three rotating runs per
+mode, five Rust threads for areas, 150 km:
+
+| Place and radius | Observers | Rust | Uncorrected GPU | Corrected GPU | Rust / corrected |
+|---|---:|---:|---:|---:|---:|
+| Jerusalem point | 1 | 0.054 | 0.186 | 0.191 | 0.28× |
+| Jerusalem 500 m | 82 | 1.025 | 0.895 | 1.011 | 1.01× |
+| Great Neck 500 m | 82 | 1.136 | 1.073 | 1.252 | 0.91× |
+| Jerusalem 1.25 km | 493 | 5.240 | 3.827 | 4.517 | 1.16× |
+
+The GPU is 2.4 to 2.8 times faster than before skipping on these areas, but the CPU gained as much, so
+it is ahead only on the largest search. Single runs of one mode varied by up to 16%, which is about
+the size of that lead. All corrected raw results and JSON matched Rust. In the largest search Rust
+retraced 845 of 611,320 directions.
+
+`bench_cuda.py` without `--production` or `--skadi` makes its terrain in writable arrays, which the CPU
+never skips over. Its Rust times are not comparable with these.
+
+### Before skipping
+
 All times are local median seconds on the RTX 3060 Laptop GPU machine, three rotating runs per
 mode, five Rust tracing threads for areas. The timer includes host/device copies, horizon selection,
 and corrections when enabled. It excludes the initial file checksum check, CUDA setup and JSON
@@ -141,8 +180,7 @@ byte. In the largest search Rust retraced 222 of 611,320 directions. The resulti
 the observed timing variation, including some apparent savings from adding corrections, should
 not be interpreted as speedups.
 
-The regular 1,554-sample runs used dynamic shared memory. Forcing global scratch for the Jerusalem
-point produced the same raw values and JSON. The synthetic regression tests cover 1,152, 1,153,
+The synthetic regression tests cover 1,152, 1,153,
 1,554, 8,192 and 100,001 samples, including multiple launches reusing the same global scratch buffer.
 
 ## Earlier full tracer benchmark on synthetic and public terrain

@@ -18,26 +18,32 @@ def device(gpu):
             drv.cuCtxPopCurrent()
 
 
+WORKSPACE_MB = 256
+
+
+def split(ds, within):
+    """Where each run of steps starts, and the end: at most 16 steps and 2.5 km, on one side of the fine data's reach
+    (as native/src/lib.rs has them)."""
+    out, start = [0], 0
+    for s in range(1, len(ds)):
+        if s - start == 16 or ds[s] - ds[start] > 2500. or (ds[s] <= within) != (ds[start] <= within):
+            out.append(s)
+            start = s
+    return np.array([*out, len(ds)], np.int32)
+
+
 class Tracer:
     def __init__(self, gpu):
         self.gpu = gpu
         self.keys = {}
         self.cache = None
         self.correct = True
-        self.shared_launches = self.global_launches = 0
+        self.launches = 0
         self.retraced = self.rays = 0
         with device(gpu):
             self.module = compile_kernel(True)
             self.fn = check(drv.cuModuleGetFunction(self.module, b"trace"))
-            device_id = check(drv.cuCtxGetDevice())
-            maximum = check(drv.cuDeviceGetAttribute(
-                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device_id))
-            static = check(drv.cuFuncGetAttribute(drv.CUfunction_attribute.CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
-                                                  self.fn))
-            self.shared_bytes = max(0, maximum - static)
-            if self.shared_bytes:
-                check(drv.cuFuncSetAttribute(self.fn, drv.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                             self.shared_bytes))
+            self.squares = check(drv.cuModuleGetFunction(self.module, b"bounds"))
         self.resample = kernel._dll.kernel_resample
         self.resample.restype = C.c_bool
         self.resample.argtypes = [C.POINTER(kernel._Params), C.POINTER(kernel._Tile), C.c_size_t,
@@ -46,6 +52,34 @@ class Tracer:
             raise ValueError("unexpected refinement settings")
         if len(terrain.K_ALTERNATES) != 23 or terrain.K_REFINE != terrain.K_ALTERNATES[::2]:
             raise ValueError("unexpected coefficient grid")
+
+    def bounds(self, table, cache):
+        """The lowest and highest heights by square of each tile, made on the GPU and kept with it."""
+        out = np.zeros(max(1, len(table)), np.uint64)
+        tiles = None
+        for q, t in enumerate(table):
+            if not t.data:
+                continue
+            key = "bounds", t.data
+            if key not in cache:
+                small = (t.n - 1 + 7) // 8
+                large = (small + 3) // 4
+                size = 8 * (small**2 + large**2)
+                ptr = check(drv.cuMemAlloc(size))
+                cache[key] = np.empty(0), ptr       # freed with the tiles (Sampler.resident)
+                if tiles is None:
+                    raw = np.frombuffer(table, np.uint8)
+                    tiles = check(drv.cuMemAlloc(raw.nbytes))
+                    check(drv.cuMemcpyHtoD(tiles, raw.ctypes.data, raw.nbytes))
+                for level, side in enumerate((small, large)):
+                    args = [C.c_void_p(int(tiles)), C.c_int(q), C.c_void_p(int(ptr)), C.c_int(level)]
+                    params = np.array([C.addressof(v) for v in args], dtype=np.uintp)
+                    check(drv.cuLaunchKernel(self.squares, (side*side + 255)//256, 1, 1, 256, 1, 1, 0, 0,
+                                             params.ctypes.data, 0))
+            out[q] = int(cache[key][1])
+        if tiles is not None:
+            check(drv.cuMemFree(tiles))
+        return out
 
     def batch(self, cache, compiled, spots, eyes, az, ds, floor, profiles, refine=None):
         if cache is not self.cache:
@@ -79,7 +113,8 @@ class Tracer:
             with device(self.gpu):
                 dev_table = (kernel._Tile * len(table)).from_buffer_copy(table)
                 self.gpu.bind_tiles(dev_table, arrays, cache, limit=768 * 1024**2)
-                missing = self.launch(obs[start:end], az, ds, cfg, dev_table, rows[start:end], refine, nk)
+                squares = self.bounds(dev_table, cache)
+                missing = self.launch(obs[start:end], az, ds, cfg, dev_table, squares, rows[start:end], refine, nk)
             if not missing.any():
                 start = end
                 continue
@@ -120,25 +155,31 @@ class Tracer:
                             row[i, 5:5+len(pairs)*2] = np.ravel(pairs)
         return rows
 
-    def launch(self, obs, az, ds, cfg, table, rows, refine, nk):
+    def launch(self, obs, az, ds, cfg, table, squares, rows, refine, nk):
         missing = np.zeros(4096, np.uint32)
-        inputs = [obs, az, ds, cfg, np.frombuffer(table, np.uint8), missing]
+        runs = split(ds, cfg[0])
+        run_of = np.repeat(np.arange(len(runs) - 1, dtype=np.int32), np.diff(runs))
+        inputs = [obs, az, ds, cfg, np.frombuffer(table, np.uint8), missing, runs, run_of, squares]
+        # trace.cu: PAD and Cubic hold to here
+        quick = int(np.abs(obs[:, 0]).max() + np.degrees(ds[-1] / terrain.R_EARTH) < 65.)
         rays = len(obs)*len(az)
         extra = (15 if nk else 3)*81 if refine else 0
-        per_ray = (2*len(ds) + 3*extra)*8
-        shared = per_ray if per_ray <= self.shared_bytes else 0
-        # Reuse a bounded pool across launches if a ray exceeds shared memory.
-        blocks = rays if shared else min(rays, max(1, (128 << 20)//per_ray))
-        scratch = 0 if shared else blocks*per_ray
-        needed = rows.nbytes + sum(a.nbytes for a in inputs) + 7*256 + scratch
+        nr = len(runs) - 1
+        capacity = len(ds) + extra
+        # as laid out in trace.cu
+        per_ray = (max(nr, 15)*64 + nr*28 + capacity*32 + len(ds)*12 + 15) & ~15
+        # Reuse a bounded pool across launches.
+        blocks = min(rays, max(1, (WORKSPACE_MB << 20)//per_ray))
+        scratch = blocks*per_ray
+        needed = rows.nbytes + sum(a.nbytes for a in inputs) + 11*256 + scratch
         gpu = self.gpu
         if gpu.capacity < needed:
             if gpu.buffer is not None:
                 check(drv.cuMemFree(gpu.buffer))
                 gpu.buffer, gpu.capacity = None, 0
-            capacity = (needed + 16777215) & ~16777215
-            gpu.buffer = check(drv.cuMemAlloc(capacity))
-            gpu.capacity = capacity
+            size = (needed + 16777215) & ~16777215
+            gpu.buffer = check(drv.cuMemAlloc(size))
+            gpu.capacity = size
         ptr = int(gpu.buffer)
         args = []
         for arr in inputs:
@@ -148,17 +189,17 @@ class Tracer:
             ptr += (arr.nbytes+255) & ~255
         args.append(C.c_void_p(ptr))
         check(drv.cuMemsetD8(ptr, 0, rows.nbytes))
-        args.extend(C.c_int(v) for v in (len(table), len(az), len(ds), refine, nk, rows.shape[-1]))
+        args.extend(C.c_int(v) for v in (len(table), len(az), len(ds), nr, refine, nk, rows.shape[-1],
+                                        quick, per_ray))
         first = C.c_int()
-        args.extend([C.c_void_p(0 if shared else ptr+rows.nbytes), first])
+        args.extend([C.c_void_p((ptr+rows.nbytes+255) & ~255), first])
         params = np.array([C.addressof(v) for v in args], dtype=np.uintp)
         for start in range(0, rays, blocks):
             first.value = start
-            check(drv.cuLaunchKernel(self.fn, min(blocks, rays-start), 1, 1, 128, 1, 1, shared, 0,
+            check(drv.cuLaunchKernel(self.fn, min(blocks, rays-start), 1, 1, 128, 1, 1, 0, 0,
                                      params.ctypes.data, 0))
             gpu.calls += 1
-            self.shared_launches += bool(shared)
-            self.global_launches += not shared
+            self.launches += 1
         check(drv.cuMemcpyDtoH(missing.ctypes.data, args[5].value, missing.nbytes))
         if not missing.any():
             check(drv.cuMemcpyDtoH(rows.ctypes.data, ptr, rows.nbytes))

@@ -45,11 +45,11 @@ class FullTrace(unittest.TestCase):
             for count in (1152, 1153, 1554, 8192, 100001):
                 with self.subTest(samples=count):
                     az = np.linspace(60., 120., 900 if count == 8192 else 16)
-                    before = self.tracer.global_launches
+                    before = self.tracer.launches
                     self.check_site(tiles, 31.75, 35.22, 0., .65, np.linspace(1000., 25000., count), az)
                     if count == 8192:
-                        # 900 rays require more than one 128 MiB scratch allocation.
-                        self.assertGreaterEqual(self.tracer.global_launches - before, 3)
+                        # 900 rays require more than one 256 MiB scratch allocation.
+                        self.assertGreaterEqual(self.tracer.launches - before, 3)
 
 
 if __name__ == "__main__":
