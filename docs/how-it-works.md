@@ -626,6 +626,9 @@ people live in. So:
   York's NTAs, Toronto's neighbourhoods, Johannesburg's wards...), or whole where it has none
 * `area=finest`: the finest official unit containing the point - a Jerusalem sub-quarter, a New York NTA,
   a village rather than the town around it - for those who divide even a small city
+* `area=ibur`: the halachic town (ibur ha'ir, O.C. 398: homes joined house to house within 70⅔ amot) where
+  outlines were imported (`areas/import_outlines.py`, from a GeoJSON; `areas.halachic_file`), else as `area=auto` with an
+  `areaNote`. Only on request: a municipal border may cut one halachic town in several or join two
 
 ```sh
 curl 'http://127.0.0.1:8787/v1/area?lat=40.609283058016736&lon=-73.96828881865329'               # which area (no polygons)

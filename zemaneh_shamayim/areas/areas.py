@@ -32,6 +32,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 LEVEL_NEIGHBOURHOOD = 30
+HALACHIC_KIND = "halachic town"        # import_outlines.py's areas, for area=ibur
 LEVEL_LOCALITY = 20
 LEVEL_COARSE = 10
 
