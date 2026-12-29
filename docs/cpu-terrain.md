@@ -44,7 +44,6 @@ hollows below the sea, tile corners, the antimeridian, high latitudes) and compa
 
 Laptop, production snapshot, 150 km, median of rotating runs against the build before this change. All raw
 results and JSON were identical, and the 493-spot JSON has the digest measured on myVPS (below).
-**Not yet measured on myVPS.**
 
 | Area | Observers | Threads | Before | With skipping |
 |---|---:|---:|---:|---:|
@@ -56,6 +55,19 @@ results and JSON were identical, and the 493-spot JSON has the digest measured o
 
 The 493-observer medians are of two runs, the others of three (areas) or five (points). Terrain was in memory;
 a first request that has to read its tiles from disk was not timed.
+
+myVPS, 2026-12-29, isolated copies at low priority beside the live service, five threads for areas. "Deployed" is
+4638079 (the live source), "Shared rows" b6fb97b. All three gave identical raw results and JSON in every case.
+
+| Area | Observers | Deployed | Shared rows | With skipping |
+|---|---:|---:|---:|---:|
+| Jerusalem 1.25 km | 493 | 23.57 s | 15.11 s | 7.70 s |
+| Jerusalem 0.5 km | 82 | 3.60 s | 2.68 s | 1.44 s |
+| Great Neck 0.5 km | 82 | 4.21 s | 3.10 s | 1.44 s |
+| Jerusalem point | 1 | 0.203 s | 0.137 s | 0.058 s |
+| Great Neck point | 1 | 0.252 s | 0.177 s | 0.064 s |
+
+Medians of three runs (two for 493 observers), with up to 42% between the fastest and slowest run of one build.
 
 ## Running
 
